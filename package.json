@@ -1,0 +1,31 @@
+{
+  "name": "night-shift",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Night Shift Dependency Doctor: four Omega agents (Scout, Upgrader, Gatekeeper, Reporter) that upgrade npm dependencies overnight, crash-safe, with Tirion as the code fixer.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.mjs",
+    "verify-log": "node src/verify-log-cli.mjs",
+    "lint": "eslint .",
+    "test": "node --test test/*.test.mjs",
+    "pretest:coverage": "node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\"",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=src/** --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/*.test.mjs",
+    "check": "npm run lint && npm test"
+  },
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@future-agi/omega-core": "^1.5.0",
+    "@future-agi/omega-memory": "^1.5.0",
+    "@future-agi/omega-sdk": "^1.5.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "eslint-plugin-sonarjs": "^4.2.3",
+    "globals": "^17.15.0"
+  }
+}

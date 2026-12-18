@@ -1,0 +1,35 @@
+{
+  "name": "night-shift-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Target repository for the Night Shift Dependency Doctor: real dependencies pinned to outdated versions, with a real test suite.",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "pretest:coverage": "node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\"",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=src/** --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/*.test.js"
+  },
+  "dependencies": {
+    "ajv": "6.12.6",
+    "chalk": "4.1.2",
+    "commander": "6.2.1",
+    "dayjs": "1.11.0",
+    "debug": "4.3.4",
+    "dotenv": "16.0.3",
+    "escape-html": "1.0.2",
+    "marked": "4.3.0",
+    "ms": "2.1.2",
+    "p-limit": "4.0.0",
+    "qs": "6.11.0",
+    "semver": "7.5.0",
+    "slugify": "1.6.5",
+    "uuid": "8.3.2",
+    "validator": "13.9.0",
+    "yaml": "1.10.2"
+  },
+  "license": "MIT"
+}

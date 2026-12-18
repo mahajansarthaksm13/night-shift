@@ -1,0 +1,216 @@
+import { agent, defineWorkflow, inputStep, outputStep, runAgent, tool, toolStep } from "@future-agi/omega-core";
+import { runDurableWorkflow } from "../durable-workflow.mjs";
+import { branchName, git, gitOk, isClean, npm, returnToBase, tail } from "../git.mjs";
+import { fixerTools, readChangelog } from "./fixer-tools.mjs";
+import { runTirionFix } from "./tirion-fixer.mjs";
+
+const AGENT = "upgrader";
+export const MAX_FIX_STEPS = 3;
+const ITEM_ARGS = { name: "{{input.name}}", target: "{{input.target}}" };
+const ITEM_SCHEMA = { name: "string", target: "string" };
+const ATTEMPT_SCHEMA = { name: "string", target: "string", attempt: "integer" };
+
+const FIXER_INSTRUCTIONS = [
+  "You are the Upgrader's fixer on an unattended night shift. A dependency was upgraded and the test suite fails.",
+  "Read the failing output, the changelog and the relevant source files, then change the repository's own code so the",
+  "tests pass with the new version. Make the smallest change that works. Do not edit lockfiles, do not downgrade the",
+  "package, and do not delete or skip tests. Never ask a question: if the fix is unclear, change nothing and explain why.",
+  "Finish with a short summary of what you changed."
+].join(" ");
+
+/** The upgrade pipeline: every step is its own superstep, so every one is checkpointed. */
+export function upgradeWorkflow() {
+  const steps = [inputStep(), toolStep("prepare_branch", "prepare_branch", { arguments: ITEM_ARGS })];
+  steps.push(toolStep("install", "install_package", { arguments: ITEM_ARGS }));
+  steps.push(toolStep("test_0", "run_tests", { arguments: { ...ITEM_ARGS, attempt: 0 } }));
+  for (let attempt = 1; attempt <= MAX_FIX_STEPS; attempt += 1) {
+    steps.push(toolStep(`fix_${attempt}`, "attempt_fix", { arguments: { ...ITEM_ARGS, attempt } }));
+    steps.push(toolStep(`test_${attempt}`, "run_tests", { arguments: { ...ITEM_ARGS, attempt } }));
+  }
+  steps.push(toolStep("settle", "settle_upgrade", { arguments: ITEM_ARGS }), outputStep("final", { inputFrom: "nodes.settle.content" }));
+  return defineWorkflow({ id: "upgrade", name: "Upgrader: one package on its own branch", steps }).workflow;
+}
+
+function itemOf(ctx, name, target) {
+  return ctx.store.item(ctx.nightId, name, target);
+}
+
+function record(ctx, item, fields) {
+  return ctx.store.updateItem(ctx.nightId, item.name, item.target, fields);
+}
+
+/** Why a test or fix step has nothing to do, or undefined when it should run. */
+function skipReason(ctx, item, attempt, kind) {
+  const { detail } = item;
+  if (detail.install?.ok === false) return "install failed";
+  if (detail.testsPassed) return "tests already pass";
+  if (kind === "test" && attempt > 0 && !detail[`fix_${attempt}`]?.ran) return `fix ${attempt} did not run`;
+  if (kind !== "fix") return undefined;
+  if (attempt > ctx.config.maxFixAttempts) return `MAX_FIX_ATTEMPTS is ${ctx.config.maxFixAttempts}`;
+  if (ctx.config.fixerEngine === "off") return "FIXER_ENGINE is off";
+  if (ctx.config.fixerEngine === "omega" && !ctx.modelLive) return "no live model configured (OMEGA_MODEL_BASE_URL)";
+  return undefined;
+}
+
+async function prepareBranch(ctx, { name, target }) {
+  const item = itemOf(ctx, name, target);
+  const branch = branchName(ctx.config.branchPrefix, name, target);
+  await git(ctx, ["reset", "--hard"]);
+  await gitOk(ctx, ["checkout", "-B", branch, ctx.config.baseBranch]);
+  record(ctx, item, { status: "upgrading", branch });
+  return { branch };
+}
+
+async function installPackage(ctx, { name, target }) {
+  const item = itemOf(ctx, name, target);
+  const result = await npm(ctx, ["install", `${name}@${target}`], { timeoutMs: ctx.config.testTimeoutMs });
+  const install = { ok: result.code === 0, code: result.code, output: tail(`${result.stdout}\n${result.stderr}`, 3000) };
+  record(ctx, item, { detail: { install } });
+  return { ok: install.ok, code: install.code };
+}
+
+async function runTests(ctx, { name, target, attempt }) {
+  const item = itemOf(ctx, name, target);
+  const skipped = skipReason(ctx, item, attempt, "test");
+  if (skipped) return { skipped };
+  const result = await npm(ctx, ["test"], { timeoutMs: ctx.config.testTimeoutMs });
+  const passed = result.code === 0 && !result.timedOut;
+  const outcome = { passed, code: result.code, timedOut: result.timedOut, output: tail(`${result.stdout}\n${result.stderr}`) };
+  record(ctx, item, { detail: { [`test_${attempt}`]: outcome, testsPassed: passed } });
+  ctx.log.write(AGENT, `${name}@${target}`, passed ? "tests.passed" : "tests.failed", { attempt, code: result.code });
+  return { passed, code: result.code };
+}
+
+function fixPrompt(ctx, item, attempt) {
+  const lastTest = item.detail[`test_${attempt - 1}`];
+  const changelog = readChangelog(ctx.config.targetDir, item.name);
+  return [
+    `Package ${item.name} was upgraded from ${item.current} to ${item.target} (${item.risk} change).`,
+    `This is fix attempt ${attempt} of ${ctx.config.maxFixAttempts}.`,
+    "Failing test output (tail):",
+    lastTest?.output ?? "(none recorded)",
+    changelog.file ? `Changelog ${changelog.file} (start):\n${changelog.text.slice(0, 6000)}` : "The package ships no changelog file."
+  ].join("\n\n");
+}
+
+/** The fixer that runs inside Omega: an Omega agent with file tools confined to the checkout. */
+async function runOmegaFix(ctx, item, attempt, prompt) {
+  const files = [];
+  const fixer = agent({
+    id: "upgrader-fixer",
+    name: "Upgrader fixer",
+    instructions: FIXER_INSTRUCTIONS,
+    model: ctx.model.id,
+    tools: fixerTools(ctx.config.targetDir, item.name, (path) => files.push(path))
+  });
+  try {
+    const output = await runAgent(fixer, prompt, { providers: [ctx.model], maxTurns: 30 });
+    return { ran: true, engine: "omega", summary: tail(String(output.content ?? ""), 2000), files };
+  } catch (error) {
+    return { ran: true, engine: "omega", summary: "", files, error: tail(error.message, 1000) };
+  }
+}
+
+async function attemptFix(ctx, { name, target, attempt }) {
+  const item = itemOf(ctx, name, target);
+  const skipped = skipReason(ctx, item, attempt, "fix");
+  if (skipped) {
+    // Record why a needed fix did not run, so the report can say so.
+    if (!item.detail.testsPassed && item.detail.install?.ok !== false) {
+      record(ctx, item, { detail: { [`fix_${attempt}`]: { ran: false, skipped } } });
+    }
+    return { skipped };
+  }
+  const prompt = fixPrompt(ctx, item, attempt);
+  const fix =
+    ctx.config.fixerEngine === "tirion" ? await runTirionFix(ctx, item, attempt, prompt) : await runOmegaFix(ctx, item, attempt, prompt);
+  const fields = { detail: { [`fix_${attempt}`]: fix } };
+  if (fix.ran) fields.attempts = attempt;
+  record(ctx, item, fields);
+  ctx.log.write(AGENT, `${name}@${target}`, fix.ran ? "fix.attempted" : "fix.skipped", {
+    attempt,
+    engine: ctx.config.fixerEngine,
+    skipped: fix.skipped ?? null,
+    error: fix.error ?? null
+  });
+  return { ran: Boolean(fix.ran), skipped: fix.skipped ?? null };
+}
+
+function failureReason(item) {
+  if (item.detail.install?.ok === false) return `npm install ${item.name}@${item.target} failed`;
+  const fixes = item.attempts ?? 0;
+  const skips = [1, 2, 3].map((n) => item.detail[`fix_${n}`]?.skipped).filter(Boolean);
+  const why = fixes === 0 && skips.length > 0 ? ` (no fix attempted: ${skips[0]})` : "";
+  const last = item.detail[`fix_${fixes}`]?.summary;
+  const fixerSaid = last ? `; fixer said: ${tail(last.replaceAll(/\s+/g, " "), 300)}` : "";
+  return `tests still fail after ${fixes} fix attempt(s)${why}${fixerSaid}`;
+}
+
+async function settleUpgrade(ctx, { name, target }) {
+  const item = itemOf(ctx, name, target);
+  if (item.detail.testsPassed) {
+    await gitOk(ctx, ["add", "-A"]);
+    if (!(await isClean(ctx))) {
+      await gitOk(ctx, ["commit", "-m", `chore(deps): bump ${name} from ${item.current} to ${target}`]);
+    }
+    const commit = await gitOk(ctx, ["rev-parse", "HEAD"]);
+    await gitOk(ctx, ["checkout", ctx.config.baseBranch]);
+    record(ctx, item, { status: "tests_passed", detail: { commit } });
+    return { status: "tests_passed" };
+  }
+  await returnToBase(ctx);
+  await git(ctx, ["branch", "-D", item.branch]);
+  const reason = failureReason(item);
+  record(ctx, item, { status: "needs_human", reason });
+  ctx.log.write(AGENT, `${name}@${target}`, "rolled_back", { reason });
+  return { status: "needs_human", reason };
+}
+
+function upgraderTools(ctx) {
+  return [
+    tool({ name: "prepare_branch", description: "Create the package's upgrade branch from the base branch.", inputSchema: ITEM_SCHEMA, execute: (input) => prepareBranch(ctx, input) }),
+    tool({ name: "install_package", description: "npm install the target version.", inputSchema: ITEM_SCHEMA, execute: (input) => installPackage(ctx, input) }),
+    tool({ name: "run_tests", description: "Run the test suite.", inputSchema: ATTEMPT_SCHEMA, execute: (input) => runTests(ctx, input) }),
+    tool({ name: "attempt_fix", description: "Let the fixer agent try to make the tests pass.", inputSchema: ATTEMPT_SCHEMA, execute: (input) => attemptFix(ctx, input) }),
+    tool({ name: "settle_upgrade", description: "Commit a passing upgrade, or roll a failing one back.", inputSchema: ITEM_SCHEMA, execute: (input) => settleUpgrade(ctx, input) })
+  ];
+}
+
+export function upgraderAgent(ctx) {
+  return agent({
+    id: "upgrader",
+    name: "Upgrader",
+    description: "Upgrades one package at a time on its own branch, with up to three code-fix attempts.",
+    instructions: "Bump one package on its own branch, install, test, try up to three fixes, then commit or roll back. Never ask a human.",
+    model: ctx.model.id,
+    tools: upgraderTools(ctx)
+  });
+}
+
+/** Upgrades one queued item; a restart resumes it from its last checkpointed step. */
+export async function runUpgrade(ctx, item) {
+  const upgrader = upgraderAgent(ctx);
+  const outcome = await runDurableWorkflow({
+    store: ctx.store,
+    nightId: ctx.nightId,
+    key: `${ctx.nightId}:upgrade:${item.name}@${item.target}`,
+    workflow: upgradeWorkflow(),
+    input: { name: item.name, target: item.target },
+    tools: upgrader.tools,
+    model: ctx.model,
+    log: ctx.log,
+    agent: AGENT
+  });
+  const after = ctx.store.item(ctx.nightId, item.name, item.target);
+  if (outcome.status === "succeeded" && (after.status === "pending" || after.status === "upgrading")) {
+    ctx.store.updateItem(ctx.nightId, item.name, item.target, { status: "error", reason: "upgrade workflow ended without a result" });
+  }
+  if (outcome.status !== "succeeded") {
+    await returnToBase(ctx).catch(() => undefined);
+    ctx.store.updateItem(ctx.nightId, item.name, item.target, {
+      status: "error",
+      reason: `upgrade workflow ${outcome.status}: ${outcome.error ?? "see run log"}`
+    });
+  }
+  return ctx.store.item(ctx.nightId, item.name, item.target);
+}
