@@ -78,6 +78,7 @@ test("a night killed with SIGKILL mid-step resumes from its last completed step"
   assert.match(report.split("\n")[0], /^\*\*0 PRs ready · 3 need you · 0 broken · \d+h \d{2}m unattended\*\*$/);
   assert.match(report, /## Needs you/);
   assert.match(report, /gamma/);
-  assert.match(report, /## Run log verification/);
+  assert.match(report, /## Unattended proof[\s\S]*\*\*PASS\*\*[\s\S]*\| Process restarts \| 1 /);
+  assert.match(report, /<details>/);
   assert.ok(existsSync(join(dir, "runs", `${nightId}.MORNING_REPORT.md`)));
 });

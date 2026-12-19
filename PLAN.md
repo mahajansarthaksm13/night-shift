@@ -26,7 +26,7 @@ The recipes import `@omega/core`. This project imports only `@future-agi/omega-*
 | Scout | `agent()` + workflow `scout` (tool steps) | `npm outdated --json --long`, ranks risk patch < minor < major (below 1.0 one level riskier), and queues items in SQLite. Prerelease, downgrade, non-semver and not-installed items are skipped with a reason. |
 | Upgrader | `agent()` + workflow `upgrade` (tool steps) | One package per branch `night-shift/<pkg>-<version>`: bump, install, test. On failure, **Tirion** runs headlessly as the code fixer (max 3 tries, each its own checkpointed step and re-test). Still failing: roll back and mark `needs_human`. |
 | Gatekeeper | `agent()` + workflow `gate` (tool steps) + polling | Pushes the branch with `GITHUB_TOKEN` (git config variables, never the command line) and opens a **draft** PR through the GitHub REST API. The fixture's CI analyses the PR in SonarQube Cloud; the Gatekeeper polls `api/qualitygates/project_status?pullRequest=N` and marks the PR ready (GraphQL `markPullRequestReadyForReview`) only when tests passed **and** the gate is `OK`. A red gate, no result within `GATE_TIMEOUT_MINUTES`, or a missing config leaves the PR a draft, with a report entry. |
-| Reporter | `agent()` for an optional narrative + deterministic Markdown | `MORNING_REPORT.md` opens with a one-line headline, e.g. `5 PRs ready · 2 need you · 0 broken · 6h 41m unattended`. Then: summary, PRs ready (with SonarQube gate links), needs you, skipped by the Scout, gate results per PR, ambiguous cases and notes, timeline, and the run-log verification summary. |
+| Reporter | `agent()` for an optional narrative + deterministic Markdown | `MORNING_REPORT.md` opens with a one-line headline, e.g. `5 PRs ready · 2 need you · 0 broken · 6h 41m unattended`. Then: an optional model-written "In short" narrative (with `OMEGA_MODEL_*` set), summary, PRs ready to merge with each PR's SonarQube gate link (one table), fixed overnight by Tirion (src/ diff, cost, duration, what was verified), needs you (the full reason from its start, plus suggested next steps), skipped by the Scout, ambiguous cases, about 8 key moments with the full timeline folded in `<details>`, and the unattended proof (span, largest gap, restarts, human inputs). All times are local (`REPORT_TIME_ZONE`, e.g. "1:51 PM IST"). |
 
 How the headline counts:
 
@@ -39,7 +39,40 @@ ambiguous case becomes a report entry (the `notes` table).
 
 ## Tirion as the fixer
 
-Tirion has a headless mode (`tirion --prompt`), so the Upgrader's fix step calls it.
+Tirion has a headless mode (`tirion --prompt`), so the Upgrader's fix step calls it. **Omega supervises
+it** with the CLI-agent pattern of cookbook recipe 52 and the how-to *Supervise CLI coding agents*:
+
+- `createShellSubagentProfile` describes the launch: command, arguments, the cost-cap variable and a
+  time limit. The fix prompt is the session's task, written to Tirion's stdin (`--prompt -`).
+- `LocalSandbox({ root: <fixture checkout>, inheritEnv: false, secretEnv, commandAllowlist })` runs
+  it: the working directory is the checkout, only `PATH`, `HOME`, the temp variables and the names in
+  `TIRION_PASS_ENV` (Tirion's own config folders) reach it, so `GITHUB_TOKEN`, `SONAR_TOKEN` and the
+  Omega model key never do, and only the Tirion binary may run.
+- `SubagentSupervisor` with a `FileSubagentSessionStore` (`state/tirion-sessions.json`) and a fixed
+  `supervisorId` runs each attempt as a session (`start`, then `wait`). After a crash, the next call's
+  `sweepStaleSessions()` marks the dead process's session failed. The store is encrypted with Omega's
+  store key. Omega would create that key in `~/.omega` through a hard link, which some drives and
+  sandboxes refuse, so `npm start` keeps one in `state/omega-store.key` and passes it as `OMEGA_STORE_KEY`.
+
+What recipe 52 cannot express, so our wrapper keeps it:
+
+| Safeguard | Why it stays ours |
+| --- | --- |
+| `fail-on-ask`, `--access workspace`, `--shell-sandbox required` | The Omega sandbox confines *how Tirion is started*. It cannot confine what Tirion's own tools do: `confineShell` enforces writes only on macOS (and Linux mounts), not on Windows. Tirion's own flags are the write and approval boundary, so they stay in the profile's arguments. |
+| Workspace only in the fixture dir | `LocalSandbox` accepts any root. `workdirProblem()` refuses a root inside this project, the home folder or a folder containing it, or a non-git-root, before the supervisor starts. |
+| Timeout | Both: Tirion's `--timeout` (10 min) stops it cleanly and still writes its result; the profile's `timeoutMs` (that plus a minute) is the supervisor's kill backstop. |
+| Per-call and per-night cost caps | Omega's spend budgets count Omega's own model calls, not a foreign CLI's provider spend. The per-call cap goes to Tirion as `TIRION_SESSION_COST_CAP_USD`; the cost is read from result-json and the night's total kept in SQLite. |
+| Run-log events | The supervisor writes trace events to a `TraceSink`, not our JSONL run log. We write `tirion.call.started` / `tirion.call.finished` around `start`/`wait`, with the supervisor's session id. |
+| Crash-resume of the step | The session store records sessions; resuming the night's step is still our SQLite checkpoint. |
+
+**Why Tirion says `incomplete` for a fix that works.** In the real night's result-json the fix runs end
+with `exit_code: 1`, `exit_classification: "incomplete"`, `outcome: { status: "incomplete", reason:
+"recovery_exhausted" }`, and stderr says *the check `shell: npm test` still fails ... with no file changed
+since*. Tirion grades its own edit by running `npm test` inside its shell sandbox, and there that check
+failed, though the same tests pass 19/19 when the Upgrader runs them outside it (reproduced on a copy of
+the fixture with commander 15). So Tirion's verdict is not the judge: the Upgrader's own test run is.
+When it passes after a fix, the fix is recorded as `fixed (tests verified by Gatekeeper)` and logged as
+`fix.verified`, with Tirion's own outcome kept beside it.
 
 - **Command:** `tirion -C <fixture checkout> --prompt - --mode build --access workspace --shell-sandbox required --prompt-permission-mode fail-on-ask --format result-json --timeout 600 ...`
 - **Edits without prompts:** workspace access allows file edits in the checkout without asking. Any

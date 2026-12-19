@@ -14,7 +14,7 @@ moment and start it again: it resumes from the last completed step.
 | **Scout** | Runs `npm outdated`, ranks upgrades by risk (patch < minor < major) and writes the work queue to SQLite. Prereleases, downgrades and non-semver versions are skipped with a reason. |
 | **Upgrader** | Upgrades one package at a time on its own branch `night-shift/<pkg>-<version>`: install, test. If the tests fail, it calls **Tirion headlessly** to fix the code (up to 3 tries, each re-tested). Still failing: it rolls back and marks the package *needs human*. |
 | **Gatekeeper** | Pushes a passing branch and opens a **draft** PR, so the fixture's CI runs SonarQube Cloud on it. It polls the PR's quality gate through the SonarQube Cloud API and marks the PR ready for review only when the tests passed **and** the gate is `OK`. |
-| **Reporter** | Writes `MORNING_REPORT.md`, which opens with a one-line headline. Then it lists PRs ready to merge with their gate links, what needs you and why, what was skipped and why, the gate results, the night's ambiguous cases, a timeline, and the run-log verification. |
+| **Reporter** | Writes `MORNING_REPORT.md`, which opens with a one-line headline. Then it lists PRs ready to merge with their gate links, what needs you and why, what was skipped and why, what Tirion fixed (with the src/ diff), the night's ambiguous cases, key moments with the full timeline folded away, and the unattended proof. Times are local (`REPORT_TIME_ZONE`). |
 
 When the queue is empty the night enters **watch mode**. Every 30 minutes it fetches the base branch
 (for new commits) and re-runs the Scout (for new releases), and it polls waiting gates every 5 minutes.
@@ -78,7 +78,11 @@ is running, restarts it, and checks every count.
 
 ## The Tirion code fixer
 
-Each fix attempt runs one headless Tirion turn:
+Each fix attempt runs one headless Tirion turn, supervised by Omega as in cookbook recipe 52: a
+`createShellSubagentProfile` launch profile, a `LocalSandbox` rooted at the fixture checkout with
+`inheritEnv: false` (your tokens never reach Tirion; `TIRION_PASS_ENV` adds variables it needs), and a
+`SubagentSupervisor` that records each attempt in `state/tirion-sessions.json`. PLAN.md lists which
+safeguards Omega enforces and which stay in our wrapper, and why. The command line:
 
 ```
 tirion -C <fixture checkout> --prompt - --mode build --access workspace --shell-sandbox required
@@ -108,6 +112,9 @@ tirion -C <fixture checkout> --prompt - --mode build --access workspace --shell-
   - Once the night's cap is reached, Tirion is not called again that night, and the report says so.
 - **Logging.** Every call is logged as `tirion.call.started` and `tirion.call.finished`, with its exit
   code, outcome, session id, cost, duration and the number of changed files.
+- **Verdict.** Tirion can end `incomplete` (`recovery_exhausted`) even when its fix works, because its
+  own in-sandbox test check failed. The Upgrader's own test run decides: a fix after which our tests
+  pass is recorded as "fixed (tests verified by Gatekeeper)" and logged as `fix.verified`.
 
 `FIXER_ENGINE=omega` uses an Omega agent with file tools confined to the checkout instead. It needs
 `OMEGA_MODEL_BASE_URL`, `OMEGA_MODEL` and `OMEGA_MODEL_API_KEY`. `FIXER_ENGINE=off` makes no fix attempts.
@@ -156,3 +163,21 @@ Only `@future-agi/omega-core`, `@future-agi/omega-sdk` and `@future-agi/omega-me
 install anything from the `@omega/*` npm scope: it belongs to an unrelated party. The Omega cookbook
 recipes this project follows (39 crash-safe workflow, 41 nightly scheduled agent) still import
 `@omega/core`; here those imports are `@future-agi/omega-core`.
+
+## Resetting the fixture between nights
+
+`scripts/reset-fixture.mjs` closes the open Night Shift pull requests on the fixture repository and deletes
+their `night-shift/*` branches, so the next night starts from a clean target. It only touches branches under
+`night-shift/`.
+
+```sh
+node --env-file=.env scripts/reset-fixture.mjs           # dry run: lists what it would do
+node --env-file=.env scripts/reset-fixture.mjs --apply   # closes the PRs and deletes the branches
+```
+
+## Tools used to build this
+
+- **Tirion** (Sonar's coding agent) built the project: the agents, the durability layer, the tests, the
+  fixture repository and the CI setup.
+- **Claude** (Anthropic) was used alongside it as a reviewer and planner: reviewing Tirion's plan and diffs,
+  checking the test night's logs, and writing `scripts/reset-fixture.mjs`.

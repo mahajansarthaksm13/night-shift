@@ -1,11 +1,16 @@
 import { agent, defineWorkflow, inputStep, outputStep, runAgent, tool, toolStep } from "@future-agi/omega-core";
 import { runDurableWorkflow } from "../durable-workflow.mjs";
-import { branchName, git, gitOk, isClean, npm, returnToBase, tail } from "../git.mjs";
+import { branchName, git, gitOk, headWords, isClean, npm, returnToBase, tail } from "../git.mjs";
 import { fixerTools, readChangelog } from "./fixer-tools.mjs";
 import { runTirionFix } from "./tirion-fixer.mjs";
 
 const AGENT = "upgrader";
 export const MAX_FIX_STEPS = 3;
+/**
+ * Tirion grades its own fix by running the tests inside its shell sandbox. When that check fails
+ * there (outcome `incomplete`, reason `recovery_exhausted`), our own test run outside it is what counts.
+ */
+export const FIX_VERIFIED = "fixed (tests verified by Gatekeeper)";
 const ITEM_ARGS = { name: "{{input.name}}", target: "{{input.target}}" };
 const ITEM_SCHEMA = { name: "string", target: "string" };
 const ATTEMPT_SCHEMA = { name: "string", target: "string", attempt: "integer" };
@@ -76,8 +81,20 @@ async function runTests(ctx, { name, target, attempt }) {
   const result = await npm(ctx, ["test"], { timeoutMs: ctx.config.testTimeoutMs });
   const passed = result.code === 0 && !result.timedOut;
   const outcome = { passed, code: result.code, timedOut: result.timedOut, output: tail(`${result.stdout}\n${result.stderr}`) };
-  record(ctx, item, { detail: { [`test_${attempt}`]: outcome, testsPassed: passed } });
+  const detail = { [`test_${attempt}`]: outcome, testsPassed: passed };
+  const fix = item.detail[`fix_${attempt}`];
+  if (passed && fix?.ran) detail[`fix_${attempt}`] = { ...fix, verdict: FIX_VERIFIED };
+  record(ctx, item, { detail });
   ctx.log.write(AGENT, `${name}@${target}`, passed ? "tests.passed" : "tests.failed", { attempt, code: result.code });
+  if (passed && fix?.ran) {
+    ctx.log.write(AGENT, `${name}@${target}`, "fix.verified", {
+      attempt,
+      engine: fix.engine ?? null,
+      verdict: FIX_VERIFIED,
+      fixerOutcome: fix.outcome ?? null,
+      fixerOutcomeReason: fix.outcomeReason ?? null
+    });
+  }
   return { passed, code: result.code };
 }
 
@@ -142,8 +159,22 @@ function failureReason(item) {
   const skips = [1, 2, 3].map((n) => item.detail[`fix_${n}`]?.skipped).filter(Boolean);
   const why = fixes === 0 && skips.length > 0 ? ` (no fix attempted: ${skips[0]})` : "";
   const last = item.detail[`fix_${fixes}`]?.summary;
-  const fixerSaid = last ? `; fixer said: ${tail(last.replaceAll(/\s+/g, " "), 300)}` : "";
+  const fixerSaid = last ? `; fixer said: ${headWords(last, 600)}` : "";
   return `tests still fail after ${fixes} fix attempt(s)${why}${fixerSaid}`;
+}
+
+const DIFF_LINES = 150;
+
+/**
+ * What the fix changed under src/, from the base branch to the committed upgrade. Read from the
+ * commit, not the index, so a settle step re-run after a kill still finds it.
+ */
+async function sourceDiff(ctx) {
+  const diff = await git(ctx, ["diff", "--no-color", "--unified=2", `${ctx.config.baseBranch}...HEAD`, "--", "src"]);
+  if (diff.code !== 0 || !diff.stdout.trim()) return undefined;
+  const lines = diff.stdout.trimEnd().split("\n");
+  if (lines.length <= DIFF_LINES) return lines.join("\n");
+  return [...lines.slice(0, DIFF_LINES), `… ${lines.length - DIFF_LINES} more diff lines on the branch`].join("\n");
 }
 
 async function settleUpgrade(ctx, { name, target }) {
@@ -154,8 +185,10 @@ async function settleUpgrade(ctx, { name, target }) {
       await gitOk(ctx, ["commit", "-m", `chore(deps): bump ${name} from ${item.current} to ${target}`]);
     }
     const commit = await gitOk(ctx, ["rev-parse", "HEAD"]);
+    const fixed = [1, 2, 3].some((n) => item.detail[`fix_${n}`]?.verdict === FIX_VERIFIED);
+    const srcDiff = fixed ? await sourceDiff(ctx) : undefined;
     await gitOk(ctx, ["checkout", ctx.config.baseBranch]);
-    record(ctx, item, { status: "tests_passed", detail: { commit } });
+    record(ctx, item, { status: "tests_passed", detail: srcDiff ? { commit, srcDiff } : { commit } });
     return { status: "tests_passed" };
   }
   await returnToBase(ctx);

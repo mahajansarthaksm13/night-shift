@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { echoModel } from "@future-agi/omega-core";
-import { openGate, pollGates } from "../src/agents/gatekeeper.mjs";
-import { buildReport, headline } from "../src/agents/reporter.mjs";
+import { scriptedModel } from "@future-agi/omega-core/testing";
+import { readFileSync } from "node:fs";
+import { GATE_POLL_RETRIES, openGate, pollGates } from "../src/agents/gatekeeper.mjs";
+import { buildReport, headline, publishReport } from "../src/agents/reporter.mjs";
 import { RunLog, readRunLog } from "../src/run-log.mjs";
 import { StateStore } from "../src/store.mjs";
 import { createFakeExec, fakeClock, readEffects, testConfig } from "./helpers/fake-env.mjs";
@@ -87,6 +89,81 @@ test("only a green gate makes a draft PR ready; red and silent gates stay drafts
   assert.ok(!JSON.stringify(readRunLog(log.path)).includes(TOKEN));
 });
 
+function flakyFetch(failures, status = "OK") {
+  let calls = 0;
+  const fetch = async () => {
+    calls += 1;
+    if (calls <= failures) throw new TypeError("fetch failed");
+    return { status: 200, ok: true, json: async () => ({ projectStatus: { status, conditions: [] } }) };
+  };
+  return { fetch, calls: () => calls };
+}
+
+test("a gate poll that hits 'fetch failed' is retried with backoff before it gives up", async () => {
+  const { ctx, store, clock, log } = setup({});
+  await openGate(ctx, store.item("n1", "alpha", "1.0.1"));
+  const flaky = flakyFetch(2);
+  ctx.fetch = flaky.fetch;
+  const before = clock.now().getTime();
+  await pollGates(ctx);
+  assert.equal(store.item("n1", "alpha", "1.0.1").status, "ready");
+  assert.equal(flaky.calls(), 3);
+  const retries = readRunLog(log.path).filter((entry) => entry.event === "gate.poll_retry");
+  assert.deepEqual(retries.map((entry) => entry.delayMs), [2_000, 4_000]);
+  assert.equal(clock.now().getTime() - before, 6_000, "the backoff waited 2 s, then 4 s");
+  assert.ok(!readRunLog(log.path).some((entry) => entry.event === "gate.poll_failed"));
+
+  await openGate(ctx, store.item("n1", "beta", "1.3.0"));
+  const down = flakyFetch(Infinity);
+  ctx.fetch = down.fetch;
+  await pollGates(ctx);
+  assert.equal(down.calls(), 1 + GATE_POLL_RETRIES);
+  const failed = readRunLog(log.path).filter((entry) => entry.event === "gate.poll_failed");
+  assert.equal(failed.length, 1);
+  assert.match(failed[0].error, /fetch failed/);
+  assert.equal(store.item("n1", "beta", "1.3.0").status, "awaiting_gate");
+});
+
+test("other gate errors are not retried", async () => {
+  const { ctx, store, log } = setup({});
+  await openGate(ctx, store.item("n1", "alpha", "1.0.1"));
+  let calls = 0;
+  ctx.fetch = async () => {
+    calls += 1;
+    return { status: 401, ok: false, json: async () => ({}) };
+  };
+  await pollGates(ctx);
+  assert.equal(calls, 1);
+  assert.ok(readRunLog(log.path).some((entry) => entry.event === "gate.poll_failed"));
+});
+
+test("with a live model, the Reporter's Omega agent opens the report with a narrative", async () => {
+  const { ctx, store } = setup({});
+  store.updateItem("n1", "alpha", "1.0.1", { status: "ready", prNumber: 7, prUrl: "https://github.com/me/fixture/pull/7", gate: "OK" });
+  store.updateItem("n1", "gamma", "3.0.0", { status: "needs_human", reason: "tests still fail" });
+  const model = scriptedModel({ id: "scripted-reporter", turns: ["Two upgrades are ready to merge. Look at gamma first: its tests still fail."] });
+  Object.assign(ctx, { model, modelLive: true });
+  const published = await publishReport(ctx);
+  const report = readFileSync(published.path, "utf8");
+  const lines = report.split("\n");
+  assert.match(lines[0], /^\*\*1 PRs ready/);
+  const shortAt = lines.indexOf("## In short");
+  assert.ok(shortAt > 0 && shortAt < lines.findIndex((line) => line.startsWith("## ") && line !== "## In short"), "the narrative is the first section");
+  assert.match(report, /Look at gamma first: its tests still fail\./);
+  assert.equal(model.calls, 1);
+  const shown = JSON.stringify(model.requests[0].messages);
+  assert.match(shown, /gamma/);
+  assert.match(shown, /needs_human/);
+});
+
+test("a failing model leaves the report without a narrative", async () => {
+  const { ctx, log } = setup({});
+  Object.assign(ctx, { model: scriptedModel({ id: "down", turns: [new Error("provider down")] }), modelLive: true });
+  const published = await publishReport(ctx);
+  assert.doesNotMatch(readFileSync(published.path, "utf8"), /## In short/);
+  assert.ok(readRunLog(log.path).some((entry) => entry.event === "narrative.failed"));
+});
+
 test("without Sonar settings the gate is reported as unknown, and PRs can be turned off", async () => {
   const { ctx, store } = setup({});
   ctx.config.sonar = { hostUrl: "https://sonarcloud.io" };
@@ -108,32 +185,138 @@ const item = (overrides) => ({
   ...overrides
 });
 
-test("the report opens with a one-line headline and links every PR's gate", () => {
+const SRC_DIFF = [
+  "diff --git a/src/cli.js b/src/cli.js",
+  "--- a/src/cli.js",
+  "+++ b/src/cli.js",
+  "@@ -16,3 +16,3 @@",
+  "-    port: Number(program.port),",
+  "+    port: Number(program.opts().port),"
+].join("\n");
+const MARKED_REASON =
+  "tests still fail after 1 fix attempt(s); fixer said: I changed nothing, because restoring the XSS protection needs a sanitizer " +
+  "dependency and a security decision. The `sanitize` option was removed in marked 8.";
+
+function morningReport() {
   const items = [
-    item({ name: "alpha", status: "ready", prNumber: 7, prUrl: "https://github.com/me/fixture/pull/7", gate: "OK", attempts: 1 }),
-    item({ name: "beta", status: "gate_failed", prNumber: 8, prUrl: "https://github.com/me/fixture/pull/8", gate: "ERROR", reason: "quality gate failed", detail: { gateConditions: [{ metricKey: "new_coverage", actualValue: "41", errorThreshold: "80" }] } }),
+    item({
+      name: "alpha",
+      status: "ready",
+      prNumber: 7,
+      prUrl: "https://github.com/me/fixture/pull/7",
+      gate: "OK",
+      attempts: 1,
+      detail: { fix_1: { ran: true, engine: "tirion", costUsd: 0.3, durationMs: 51_000, verdict: "fixed (tests verified by Gatekeeper)" }, srcDiff: SRC_DIFF }
+    }),
+    item({ name: "zeta", status: "ready", prNumber: 9, prUrl: "https://github.com/me/fixture/pull/9", gate: "OK", risk: "patch" }),
+    item({
+      name: "beta",
+      status: "gate_failed",
+      branch: "night-shift/beta-2.0.0",
+      prNumber: 8,
+      prUrl: "https://github.com/me/fixture/pull/8",
+      gate: "ERROR",
+      reason: "quality gate failed: new_coverage 41 (limit 80); the PR stays a draft"
+    }),
+    item({ name: "marked", target: "18.4.2", current: "4.3.0", status: "needs_human", branch: "night-shift/marked-18.4.2", attempts: 1, reason: MARKED_REASON }),
     item({ name: "gamma", status: "needs_human", reason: "tests | still fail" }),
     item({ name: "delta", status: "skipped", reason: "prerelease" }),
     item({ name: "eps", status: "error", reason: "workflow failed" })
   ];
+  const at = (time) => `2026-12-19T${time}:00.000Z`;
   const entries = [
-    { ts: "2026-12-19T22:00:00.000Z", pid: 1, agent: "night-shift", step: "night", event: "process.started" },
-    { ts: "2026-12-19T22:20:00.000Z", pid: 1, agent: "scout", step: "write_queue", event: "queue.updated", added: 0 },
-    { ts: "2026-12-19T22:30:00.000Z", pid: 1, agent: "upgrader", step: "alpha@2.0.0", event: "tirion.call.finished", costUsd: 0.3 },
-    { ts: "2026-12-20T04:41:00.000Z", pid: 2, agent: "reporter", step: "report", event: "report.publishing" }
+    { ts: at("15:30"), pid: 1, agent: "night-shift", step: "night", event: "process.started" },
+    { ts: at("15:31"), pid: 1, agent: "scout", step: "write_queue", event: "queue.updated", added: 16 },
+    { ts: at("15:40"), pid: 1, agent: "scout", step: "write_queue", event: "queue.updated", added: 0 },
+    { ts: at("15:45"), pid: 1, agent: "upgrader", step: "alpha@2.0.0", event: "tirion.call.finished", costUsd: 0.3 },
+    { ts: at("15:46"), pid: 1, agent: "upgrader", step: "alpha@2.0.0", event: "fix.verified", attempt: 1, engine: "tirion" },
+    { ts: at("15:50"), pid: 1, agent: "gatekeeper", step: "alpha@2.0.0", event: "pr.opened_as_draft", pr: 7 },
+    { ts: at("15:52"), pid: 1, agent: "gatekeeper", step: "zeta@2.0.0", event: "pr.opened_as_draft", pr: 9 },
+    { ts: at("16:00"), pid: 1, agent: "upgrader", step: "marked@18.4.2", event: "rolled_back", reason: MARKED_REASON },
+    { ts: at("16:05"), pid: 1, agent: "night-shift", step: "night", event: "phase.changed", phase: "watch" },
+    { ts: at("18:00"), pid: 2, agent: "night-shift", step: "night", event: "process.started" },
+    { ts: at("22:11"), pid: 2, agent: "reporter", step: "report", event: "report.publishing" }
   ];
-  const config = { fixerEngine: "tirion", tirion: { nightCapUsd: 5 }, sonar: SONAR };
-  const night = { id: "n1", startedAt: "s", deadline: "d", tirionCalls: 1, tirionSpentUsd: 0.3, tirionCapHitAt: null };
-  const report = buildReport({ night, items, notes: [{ ts: "t", agent: "upgrader", kind: "cost_cap", message: "cap" }], entries, config, logFile: "runs/n1.jsonl" });
-  const lines = report.split("\n");
-  assert.equal(lines[0], "**1 PRs ready · 2 need you · 1 broken · 6h 41m unattended**");
-  assert.match(report, /\[OK\]\(https:\/\/sonarcloud\.io\/summary\/new_code\?id=me_fixture&pullRequest=7\)/);
-  assert.match(report, /\[ERROR\]\(https:\/\/sonarcloud\.io\/summary\/new_code\?id=me_fixture&pullRequest=8\)/);
-  assert.match(report, /new_coverage=41 \(limit 80\)/);
-  assert.match(report, /tests \\\| still fail/);
-  assert.match(report, /## Skipped by the Scout[\s\S]*delta/);
-  assert.match(report, /## Run log verification[\s\S]*FAIL: 4 entries over 6h 41m/);
-  assert.doesNotMatch(report, /queue\.updated/);
-  assert.match(report, /tirion\.call\.finished/);
+  const config = { fixerEngine: "tirion", baseBranch: "main", tirion: { nightCapUsd: 5 }, sonar: SONAR, reportTimeZone: "Asia/Kolkata" };
+  const night = { id: "n1", startedAt: at("15:30"), deadline: "2026-12-20T01:30:00.000Z", tirionCalls: 1, tirionSpentUsd: 0.3, tirionCapHitAt: null };
+  const notes = [{ ts: at("16:10"), agent: "upgrader", kind: "cost_cap", message: "cap" }];
+  return buildReport({ night, items, notes, entries, config, logFile: "runs/n1.jsonl" });
+}
+
+const sectionOf = (report, heading) => {
+  const start = report.indexOf(`## ${heading}\n`);
+  assert.ok(start >= 0, `missing section ${heading}`);
+  const next = report.indexOf("\n## ", start + 3);
+  return report.slice(start, next < 0 ? undefined : next);
+};
+
+test("the report opens with a one-line headline and shows every time in local time", () => {
+  const report = morningReport();
+  assert.equal(report.split("\n")[0], "**2 PRs ready · 3 need you · 1 broken · 6h 41m unattended**");
+  assert.doesNotMatch(report, /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/, "no UTC ISO timestamps");
+  assert.match(sectionOf(report, "Summary"), /started Sat, Dec 19, 9:00 PM IST, morning deadline Sun, Dec 20, 7:00 AM IST/);
+  assert.match(sectionOf(report, "Ambiguous cases and notes"), /\| 9:40 PM IST \| upgrader \| cost_cap \| cap \|/);
   assert.equal(headline([], { durationMs: 0 }), "0 PRs ready · 0 need you · 0 broken · 0h 00m unattended");
+});
+
+test("ready PRs and their quality gates are one table", () => {
+  const report = morningReport();
+  assert.doesNotMatch(report, /## Quality gate results/);
+  const ready = sectionOf(report, "PRs ready to merge");
+  assert.match(ready, /\| alpha \| 1\.0\.0 → 2\.0\.0 \(major\) \| \[#7\]\(https:\/\/github\.com\/me\/fixture\/pull\/7\) \| fixed by Tirion \(attempt 1\) \| \[OK\]\(https:\/\/sonarcloud\.io\/summary\/new_code\?id=me_fixture&pullRequest=7\) \|/);
+  assert.match(ready, /\| zeta \| .* \| upgraded cleanly \| \[OK\]/);
+});
+
+test("fixes Tirion made overnight show their src/ diff, cost, duration and verification", () => {
+  const fixed = sectionOf(morningReport(), "Fixed overnight by Tirion");
+  assert.match(fixed, /### alpha 1\.0\.0 → 2\.0\.0 \(major\)/);
+  assert.match(fixed, /fixed by Tirion on attempt 1 of 1 · Tirion cost \$0\.30 · took 51 s · tests \+ SonarQube gate verified · PR \[#7\]/);
+  assert.match(fixed, /\+1 −1 lines in src\/:/);
+  assert.match(fixed, /~~~diff\n[\s\S]*\+ {4}port: Number\(program\.opts\(\)\.port\),\n~~~/);
+  assert.doesNotMatch(fixed, /zeta/, "a clean upgrade is not a fix");
+});
+
+test("needs-you rows keep the whole reason from its start and suggest next steps", () => {
+  const needYou = sectionOf(morningReport(), "Needs you");
+  assert.match(needYou, /\| Package \| Change \| Status \| Why \| Suggested next steps \|/);
+  const marked = needYou.split("\n").find((line) => line.startsWith("| marked "));
+  assert.ok(marked.includes(MARKED_REASON.replaceAll("`", "`")), "the full reason, start to end");
+  assert.match(marked, /1\. Make the decision the fixer named above/);
+  assert.match(marked, /<br>2\. Reproduce: `git checkout -b night-shift\/marked-18\.4\.2 main && npm install marked@18\.4\.2 && npm test`/);
+  const beta = needYou.split("\n").find((line) => line.startsWith("| beta "));
+  assert.match(beta, /quality gate failed · PR \[#8\]\([^)]*\) · gate \[ERROR\]\(https:\/\/sonarcloud\.io\/summary\/new_code\?id=me_fixture&pullRequest=8\)/);
+  assert.match(beta, /new_coverage 41 \(limit 80\)/);
+  assert.match(beta, /1\. Open the gate link, fix the failed conditions on `night-shift\/beta-2\.0\.0`/);
+  assert.match(needYou, /tests \\\| still fail/);
+  assert.match(needYou, /\| eps \| .*broken: the agent itself failed.*Look up eps@2\.0\.0 in the run log/);
+  assert.match(morningReport(), /## Skipped by the Scout[\s\S]*delta/);
+});
+
+test("the timeline shows the key moments, with the full log folded away", () => {
+  const timeline = sectionOf(morningReport(), "Timeline of the night");
+  const [keyPart, fullPart] = timeline.split("<details>");
+  const moments = keyPart.split("\n").filter((line) => line.startsWith("- **"));
+  assert.deepEqual(moments, [
+    "- **Sat, Dec 19, 9:00 PM IST**: Night shift started",
+    "- **9:01 PM IST**: Scout queued 16 upgrade(s), safest first",
+    "- **9:16 PM IST**: Tirion fixed alpha@2.0.0 (attempt 1); our tests pass",
+    "- **9:20 PM IST**: First PR opened: alpha@2.0.0 (#7)",
+    `- **9:30 PM IST**: marked@18.4.2 needs a human: tests still fail after 1 fix attempt(s); fixer said: I changed nothing, because restoring the XSS protection needs a sanitizer dependency…`,
+    "- **9:35 PM IST**: Queue empty: watch mode, re-checking for new commits and releases",
+    "- **11:30 PM IST**: Process restarted and resumed from its last saved step",
+    "- **Sun, Dec 20, 3:41 AM IST**: Morning report published"
+  ]);
+  assert.match(fullPart, /^\n<summary>Full timeline \(10 entries\)<\/summary>\n\n/);
+  assert.match(fullPart, /tirion\.call\.finished/);
+  assert.equal(fullPart.match(/queue\.updated/g).length, 1, "a Scout pass that added nothing is left out");
+  assert.match(fullPart, /<\/details>/);
+});
+
+test("the Unattended proof section reports span, largest gap, restarts and human inputs", () => {
+  const proof = sectionOf(morningReport(), "Unattended proof");
+  assert.match(proof, /\*\*FAIL\*\*, from `npm run verify-log` over `runs\/n1\.jsonl`/);
+  assert.match(proof, /\| Span of the run log \| 6h 41m \(Sat, Dec 19, 9:00 PM IST → Sun, Dec 20, 3:41 AM IST\) \| ✔ at least 6h \|/);
+  assert.match(proof, /\| Largest gap between entries \| 4h 11m \(after Sat, Dec 19, 11:30 PM IST\) \| ✘ at most 35m \|/);
+  assert.match(proof, /\| Process restarts \| 1 \(each resumed from its last saved step\) \|/);
+  assert.match(proof, /\| Human inputs \| 0 \| ✔ must be 0 \|/);
 });

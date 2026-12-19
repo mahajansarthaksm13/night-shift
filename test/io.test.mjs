@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fixerTools, insideRepo, readChangelog } from "../src/agents/fixer-tools.mjs";
 import { createExec, findNpmCli } from "../src/exec.mjs";
-import { branchName, tail } from "../src/git.mjs";
+import { branchName, headWords, tail } from "../src/git.mjs";
 import { createGithub, gitAuthEnv } from "../src/github.mjs";
 import { createModel } from "../src/model.mjs";
+import { ensureOmegaStoreKey } from "../src/omega-store-key.mjs";
 import { gateUrl, pullRequestGate, sonarConfigured } from "../src/sonarcloud.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "night-shift-io-"));
@@ -54,6 +55,11 @@ test("file tools stay inside the repository", () => {
 test("branch names, tails, and git auth through the environment", () => {
   assert.equal(branchName("night-shift/", "@types/node", "24.0.1"), "night-shift/types-node-24.0.1");
   assert.equal(tail("abcdef", 3), "def");
+  assert.equal(headWords("  short\n message "), "short message");
+  assert.equal(headWords("The first sentence matters most. Then details, details.", 30), "The first sentence matters…");
+  assert.equal(headWords("Stop here, at the comma please", 12), "Stop here…");
+  assert.equal(headWords("x".repeat(20), 10), `${"x".repeat(10)}…`, "one long word is cut where it must be");
+  assert.equal(headWords(undefined), "");
   const env = gitAuthEnv("tok");
   assert.equal(env.GIT_CONFIG_KEY_0, "http.https://github.com/.extraheader");
   assert.equal(env.GIT_CONFIG_VALUE_0, `AUTHORIZATION: basic ${Buffer.from("x-access-token:tok").toString("base64")}`);
@@ -87,6 +93,20 @@ test("SonarQube Cloud gate statuses", async () => {
   await assert.rejects(pullRequestGate(sonar, 1, reply(401, {})), /401/);
   assert.equal(gateUrl(sonar, 5), "https://sonarcloud.io/summary/new_code?id=k&pullRequest=5");
   assert.equal(sonarConfigured({ projectKey: "k" }), false);
+});
+
+test("the Omega store key is made once with the night's state and reused after a restart", () => {
+  const stateDir = join(dir, "state-key");
+  const first = {};
+  const file = ensureOmegaStoreKey(stateDir, first);
+  assert.equal(Buffer.from(first.OMEGA_STORE_KEY, "base64").length, 32);
+  const restarted = {};
+  ensureOmegaStoreKey(stateDir, restarted);
+  assert.equal(restarted.OMEGA_STORE_KEY, first.OMEGA_STORE_KEY);
+  assert.equal(readFileSync(file, "utf8").trim(), first.OMEGA_STORE_KEY);
+  const chosen = { OMEGA_STORE_KEY: "mine" };
+  assert.equal(ensureOmegaStoreKey(join(dir, "unused"), chosen), undefined);
+  assert.equal(chosen.OMEGA_STORE_KEY, "mine");
 });
 
 test("the model is the gateway when configured, else keyless echo", () => {

@@ -36,6 +36,17 @@ function readMorningTime(env) {
   return { hour, minute };
 }
 
+/** The time zone the morning report is written in: REPORT_TIME_ZONE, else this machine's zone. */
+function readTimeZone(env) {
+  const timeZone = env.REPORT_TIME_ZONE || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone });
+  } catch {
+    throw new Error(`REPORT_TIME_ZONE must be an IANA time zone such as Asia/Kolkata, got "${timeZone}"`);
+  }
+  return timeZone;
+}
+
 function withoutTrailingSlashes(url) {
   let end = url.length;
   while (end > 0 && url[end - 1] === "/") end -= 1;
@@ -52,9 +63,32 @@ function readGithub(env) {
   };
 }
 
+/** Host variables Tirion needs to find its own settings and credentials; nothing else reaches it. */
+const DEFAULT_TIRION_PASS_ENV = [
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "PATHEXT",
+  "COMSPEC",
+  "PROGRAMDATA",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_CACHE_HOME"
+];
+
+function readList(env, name, fallback) {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  return raw.split(",").map((entry) => entry.trim()).filter(Boolean);
+}
+
 function readTirion(env) {
   return {
     bin: env.TIRION_BIN || "tirion",
+    passEnv: [...DEFAULT_TIRION_PASS_ENV, ...readList(env, "TIRION_PASS_ENV", [])],
     timeoutSeconds: readNumber(env, "TIRION_TIMEOUT_MINUTES", 10) * 60,
     nightCapUsd: readNumber(env, "TIRION_NIGHT_COST_CAP_USD", 5),
     callCapUsd: readNumber(env, "TIRION_CALL_COST_CAP_USD", 1.5),
@@ -84,6 +118,8 @@ export function loadConfig(env = process.env, cwd = process.cwd()) {
     stateDb: resolve(cwd, env.STATE_DB || "state/night-shift.sqlite"),
     runsDir: resolve(cwd, env.RUNS_DIR || "runs"),
     reportPath: resolve(cwd, env.REPORT_PATH || "MORNING_REPORT.md"),
+    reportTimeZone: readTimeZone(env),
+    reportLocale: env.REPORT_LOCALE || undefined,
     morningTime: readMorningTime(env),
     watchIntervalMs: readNumber(env, "WATCH_INTERVAL_MINUTES", 30) * MINUTE_MS,
     gatePollMs: readNumber(env, "GATE_POLL_MINUTES", 5) * MINUTE_MS,

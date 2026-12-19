@@ -1,8 +1,10 @@
+import { dirname } from "node:path";
 import { configProblems, loadConfig } from "./config.mjs";
 import { systemClock } from "./clock.mjs";
 import { createExec } from "./exec.mjs";
 import { createGithub } from "./github.mjs";
 import { createModel } from "./model.mjs";
+import { ensureOmegaStoreKey } from "./omega-store-key.mjs";
 import { runNight } from "./night-shift.mjs";
 import { StateStore } from "./store.mjs";
 
@@ -12,6 +14,9 @@ if (problems.length > 0) {
   console.error(`Night Shift cannot start:\n- ${problems.join("\n- ")}\nSee .env.example.`);
   process.exit(2);
 }
+
+// The key for Omega's encrypted Tirion session store lives with the night's state, not in ~/.omega.
+ensureOmegaStoreKey(dirname(config.stateDb));
 
 const store = new StateStore(config.stateDb);
 const github = config.github.token && config.github.repo ? createGithub(config.github) : undefined;

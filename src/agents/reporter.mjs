@@ -1,10 +1,12 @@
 import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { agent, runAgent } from "@future-agi/omega-core";
-import { tail } from "../git.mjs";
+import { headWords, tail } from "../git.mjs";
 import { readRunLog, runLogPath } from "../run-log.mjs";
 import { gateUrl } from "../sonarcloud.mjs";
-import { formatDuration, verifyLog, verifySummaryLine } from "../verify-log.mjs";
+import { createTimeFormat, formatSeconds } from "../time-format.mjs";
+import { formatDuration, verifyLog } from "../verify-log.mjs";
+import { FIX_VERIFIED } from "./upgrader.mjs";
 
 const AGENT = "reporter";
 const NEED_YOU = new Set(["needs_human", "gate_failed", "gate_timeout", "gate_unknown", "local_only", "awaiting_gate", "pending", "upgrading", "tests_passed"]);
@@ -13,12 +15,14 @@ const TIMELINE_EVENTS = new Set([
   "process.stopping",
   "night.created",
   "preflight.finished",
+  "phase.changed",
   "queue.updated",
   "tests.passed",
   "tests.failed",
   "tirion.call.finished",
   "tirion.cap_reached",
   "fix.attempted",
+  "fix.verified",
   "rolled_back",
   "pr.opened_as_draft",
   "pr.ready_for_review",
@@ -47,10 +51,21 @@ const cell = (value) => String(value ?? "").replaceAll("|", String.raw`\|`).repl
 const row = (values) => `| ${values.map(cell).join(" | ")} |`;
 const change = (item) => `${item.current ?? "?"} → ${item.target} (${item.risk})`;
 const prLink = (item) => (item.prUrl ? `[#${item.prNumber}](${item.prUrl})` : "");
+const fixerName = (engine) => (engine === "omega" ? "the Omega fixer" : "Tirion");
 
 function gateLink(config, item) {
   if (!item.prNumber || !config.sonar.projectKey) return item.gate ?? "";
   return `[${item.gate ?? "PENDING"}](${gateUrl(config.sonar, item.prNumber)})`;
+}
+
+/** The fix attempts that ran for an item, in order. */
+function fixesOf(item) {
+  return [1, 2, 3].map((n) => item.detail?.[`fix_${n}`]).filter((fix) => fix?.ran);
+}
+
+/** The attempt whose fix our own test run verified, or undefined. */
+function verifiedAttempt(item) {
+  return [1, 2, 3].find((n) => item.detail?.[`fix_${n}`]?.verdict === FIX_VERIFIED);
 }
 
 export function headline(items, verify) {
@@ -65,16 +80,128 @@ function table(header, rows) {
   return [row(header), row(header.map(() => "---")), ...rows.map(row)];
 }
 
+/** Times for people: the date only when it changes from the previous stamp, else the clock time. */
+function stamper(fmt) {
+  let lastDay;
+  return (iso) => {
+    const day = fmt.day(iso);
+    const text = day === lastDay ? fmt.time(iso) : fmt.dateTime(iso);
+    lastDay = day;
+    return text;
+  };
+}
+
+function howCell(item) {
+  const attempt = verifiedAttempt(item);
+  if (attempt === undefined) return "upgraded cleanly";
+  const { engine } = item.detail[`fix_${attempt}`];
+  return `fixed by ${fixerName(engine)} (attempt ${attempt})`;
+}
+
+/** PRs ready to merge, with each PR's SonarQube Cloud gate: the one table for both. */
 function readySection(config, items) {
   const ready = items.filter((item) => item.status === "ready");
   return [
     "## PRs ready to merge",
     "",
     ...table(
-      ["Package", "Change", "PR", "Fix attempts", "SonarQube gate"],
-      ready.map((item) => [item.name, change(item), prLink(item), item.attempts, gateLink(config, item)])
+      ["Package", "Change", "PR", "How", "SonarQube gate"],
+      ready.map((item) => [item.name, change(item), prLink(item), howCell(item), gateLink(config, item)])
     )
   ];
+}
+
+/** "+3 −2 lines in src/" from a unified diff. */
+export function diffStat(diff) {
+  let added = 0;
+  let removed = 0;
+  for (const line of String(diff ?? "").split("\n")) {
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("+")) added += 1;
+    else if (line.startsWith("-")) removed += 1;
+  }
+  return `+${added} −${removed} lines in src/`;
+}
+
+function fixedBlock(config, item) {
+  const attempt = verifiedAttempt(item);
+  const runs = fixesOf(item);
+  const engine = item.detail[`fix_${attempt}`].engine;
+  const cost = runs.reduce((sum, fix) => sum + (fix.costUsd ?? 0), 0);
+  const took = runs.reduce((sum, fix) => sum + (fix.durationMs ?? 0), 0);
+  const verified =
+    item.status === "ready" ? "tests + SonarQube gate verified" : `tests verified; SonarQube gate: ${STATUS_LABEL[item.status] ?? item.status}`;
+  const facts = [
+    `fixed by ${fixerName(engine)} on attempt ${attempt} of ${runs.length}`,
+    engine === "omega" ? undefined : `Tirion cost $${cost.toFixed(2)}`,
+    `took ${formatSeconds(took)}`,
+    verified,
+    item.prUrl ? `PR ${prLink(item)}, gate ${gateLink(config, item)}` : undefined
+  ].filter(Boolean);
+  const diff = String(item.detail.srcDiff ?? "").trim();
+  const body = diff
+    ? [`${diffStat(diff)}:`, "", "~~~diff", diff, "~~~"]
+    : ["_No change under src/ was recorded for this fix._"];
+  return [`### ${item.name} ${change(item)}`, "", `- ${facts.join(" · ")}`, "", ...body, ""];
+}
+
+function fixedSection(config, items) {
+  const fixed = items.filter((item) => verifiedAttempt(item) !== undefined);
+  if (fixed.length === 0) return ["## Fixed overnight by Tirion", "", "_None: no upgrade needed a code fix that held._"];
+  return ["## Fixed overnight by Tirion", "", ...fixed.flatMap((item) => fixedBlock(config, item))].slice(0, -1);
+}
+
+function reproduce(config, item) {
+  const branch = item.branch ?? `night-shift/${item.name}`;
+  return `Reproduce: \`git checkout -b ${branch} ${config.baseBranch ?? "main"} && npm install ${item.name}@${item.target} && npm test\`.`;
+}
+
+function needsHumanSteps(config, item) {
+  const reason = item.reason ?? "";
+  if (reason.startsWith("npm install ")) {
+    return [`Read the install error in the run log; a peer dependency may need upgrading together with ${item.name}.`, reproduce(config, item)];
+  }
+  if (/cost cap/i.test(reason)) {
+    return ["Raise TIRION_NIGHT_COST_CAP_USD so tonight's run tries again, or fix it by hand.", reproduce(config, item)];
+  }
+  if (/dependenc|security|decision/i.test(reason)) {
+    return ["Make the decision the fixer named above (it would not make it unattended), then apply the fix by hand.", reproduce(config, item)];
+  }
+  return [`Read the failing test output in the run log and fix the code by hand, or pin ${item.name} below ${item.target} for now.`, reproduce(config, item)];
+}
+
+const NEXT_STEPS = {
+  needs_human: needsHumanSteps,
+  gate_failed: (config, item) => [
+    `Open the gate link, fix the failed conditions on \`${item.branch}\` and push; the gate re-runs.`,
+    `Mark PR #${item.prNumber} ready for review once the gate is green.`
+  ],
+  gate_timeout: (config, item) => [
+    `Check the SonarQube Cloud workflow run on PR #${item.prNumber}; re-run it if it never started.`,
+    "Mark the PR ready for review once the gate is green."
+  ],
+  gate_unknown: (config, item) => [
+    "Set TARGET_SONAR_PROJECT_KEY and SONAR_TOKEN in .env so the Gatekeeper checks gates.",
+    `Check PR #${item.prNumber}'s gate by hand before merging.`
+  ],
+  awaiting_gate: (config, item) => [`The gate was still running at report time: open the gate link and mark PR #${item.prNumber} ready if it is green.`],
+  local_only: (config, item) => [
+    `Push \`${item.branch}\` and open a PR, or set GITHUB_TOKEN and TARGET_GITHUB_REPO so the Gatekeeper does it.`
+  ],
+  error: (config, item) => [`Look up ${item.name}@${item.target} in the run log for the agent's error.`, "Run `npm start` again: the night resumes this step."]
+};
+const UNFINISHED = () => ["Not finished by morning: run `npm start` tonight and the queue resumes where it stopped."];
+
+export function nextSteps(config, item) {
+  const steps = NEXT_STEPS[item.status] ?? (NEED_YOU.has(item.status) ? UNFINISHED : () => []);
+  return steps(config, item);
+}
+
+function statusCell(config, item) {
+  const parts = [STATUS_LABEL[item.status] ?? item.status];
+  if (item.prUrl) parts.push(`PR ${prLink(item)}`);
+  if (item.prNumber && item.gate) parts.push(`gate ${gateLink(config, item)}`);
+  return parts.join(" · ");
 }
 
 function needYouSection(config, items) {
@@ -83,8 +210,14 @@ function needYouSection(config, items) {
     "## Needs you",
     "",
     ...table(
-      ["Package", "Change", "Status", "Why", "PR", "Gate"],
-      waiting.map((item) => [item.name, change(item), STATUS_LABEL[item.status], tail(item.reason ?? "", 400), prLink(item), gateLink(config, item)])
+      ["Package", "Change", "Status", "Why", "Suggested next steps"],
+      waiting.map((item) => [
+        item.name,
+        change(item),
+        statusCell(config, item),
+        item.reason ?? "",
+        nextSteps(config, item).map((step, index) => `${index + 1}. ${step}`).join("<br>")
+      ])
     )
   ];
 }
@@ -98,82 +231,130 @@ function skippedSection(items) {
   ];
 }
 
-function gateSection(config, items) {
-  const withPr = items.filter((item) => item.prNumber);
+function notesSection(notes, fmt) {
   return [
-    "## Quality gate results",
+    "## Ambiguous cases and notes",
     "",
-    ...table(
-      ["PR", "Package", "Gate", "Failed conditions"],
-      withPr.map((item) => [
-        prLink(item),
-        item.name,
-        gateLink(config, item),
-        (item.detail.gateConditions ?? []).map((c) => `${c.metricKey}=${c.actualValue} (limit ${c.errorThreshold})`).join("; ") || "—"
-      ])
-    )
+    ...table(["When", "Agent", "Kind", "Note"], notes.map((n) => [fmt.time(n.ts), n.agent, n.kind, n.message]))
   ];
-}
-
-function notesSection(notes) {
-  return ["## Ambiguous cases and notes", "", ...table(["When", "Agent", "Kind", "Note"], notes.map((n) => [n.ts, n.agent, n.kind, n.message]))];
 }
 
 function describe(entry) {
   const parts = [entry.step];
-  for (const key of ["attempt", "pr", "gate", "reason", "costUsd", "outcome", "added", "changed"]) {
+  for (const key of ["attempt", "pr", "gate", "phase", "reason", "costUsd", "outcome", "verdict", "added", "changed"]) {
     if (entry[key] !== undefined && entry[key] !== null) parts.push(`${key}=${entry[key]}`);
   }
   return parts.join(" ");
 }
 
-function timelineSection(entries) {
-  const picked = entries.filter((entry) => TIMELINE_EVENTS.has(entry.event) && !(entry.event === "queue.updated" && entry.added === 0));
-  const shown = picked.length > TIMELINE_LIMIT ? [...picked.slice(0, 20), ...picked.slice(-(TIMELINE_LIMIT - 20))] : picked;
-  const lines = shown.map((entry) => `- \`${entry.ts}\` **${entry.agent}** ${entry.event}: ${cell(describe(entry))}`);
-  if (shown.length < picked.length) lines.splice(20, 0, `- … ${picked.length - shown.length} more entries in the run log …`);
-  return ["## Timeline of the night", "", ...(lines.length ? lines : ["_No entries._"])];
+/** What a person would call a key moment of the night, or undefined. `seen` remembers the firsts. */
+function keyMoment(entry, seen) {
+  const once = (key, text) => {
+    if (seen.has(key)) return undefined;
+    seen.add(key);
+    return text;
+  };
+  switch (entry.event) {
+    case "process.started":
+      return once("start", "Night shift started") ?? "Process restarted and resumed from its last saved step";
+    case "queue.updated":
+      if (!entry.added || entry.added <= 0) return undefined;
+      return once("queue", `Scout queued ${entry.added} upgrade(s), safest first`) ?? `Scout found ${entry.added} new release(s)`;
+    case "pr.opened_as_draft":
+      return once("pr", `First PR opened: ${entry.step} (#${entry.pr})`);
+    case "fix.verified":
+      return `${fixerName(entry.engine)} fixed ${entry.step} (attempt ${entry.attempt}); our tests pass`;
+    case "rolled_back":
+      return `${entry.step} needs a human: ${headWords(entry.reason, 140)}`;
+    case "tirion.cap_reached":
+      return once("cap", "Tirion's night cost cap reached; no more fix attempts");
+    case "phase.changed":
+      return entry.phase === "watch" ? once("watch", "Queue empty: watch mode, re-checking for new commits and releases") : undefined;
+    case "report.publishing":
+      return "Morning report published";
+    default:
+      return undefined;
+  }
 }
 
-function summarySection(night, items, config) {
+function timelineSection(entries, fmt) {
+  const seen = new Set();
+  const stampKey = stamper(fmt);
+  const moments = entries
+    .map((entry) => ({ entry, text: keyMoment(entry, seen) }))
+    .filter((moment) => moment.text)
+    .map(({ entry, text }) => `- **${stampKey(entry.ts)}**: ${cell(text)}`);
+
+  const picked = entries.filter((entry) => TIMELINE_EVENTS.has(entry.event) && !(entry.event === "queue.updated" && entry.added === 0));
+  const shown = picked.length > TIMELINE_LIMIT ? [...picked.slice(0, 20), ...picked.slice(-(TIMELINE_LIMIT - 20))] : picked;
+  const stampAll = stamper(fmt);
+  const lines = shown.map((entry) => `- ${stampAll(entry.ts)} **${entry.agent}** ${entry.event}: ${cell(describe(entry))}`);
+  if (shown.length < picked.length) lines.splice(20, 0, `- … ${picked.length - shown.length} more entries in the run log …`);
+  return [
+    "## Timeline of the night",
+    "",
+    ...(moments.length ? moments : ["_No entries._"]),
+    "",
+    "<details>",
+    `<summary>Full timeline (${picked.length} entries)</summary>`,
+    "",
+    ...(lines.length ? lines : ["_No entries._"]),
+    "",
+    "</details>"
+  ];
+}
+
+function summarySection(night, items, config, fmt) {
   const counts = Object.entries(Object.groupBy(items, (item) => item.status)).map(([status, list]) => `${STATUS_LABEL[status] ?? status}: ${list.length}`);
-  const capNote = night.tirionCapHitAt ? " (cap reached at " + night.tirionCapHitAt + ")" : "";
+  const capNote = night.tirionCapHitAt ? " (cap reached at " + fmt.time(night.tirionCapHitAt) + ")" : "";
   return [
     "## Summary",
     "",
-    `- Night \`${night.id}\`, started ${night.startedAt}, morning deadline ${night.deadline}.`,
+    `- Night \`${night.id}\`, started ${fmt.dateTime(night.startedAt)}, morning deadline ${fmt.dateTime(night.deadline)}.`,
     `- Upgrades considered: ${items.length} (${counts.join(", ") || "none"}).`,
     `- Code fixer: ${config.fixerEngine}; Tirion calls: ${night.tirionCalls}, spent $${night.tirionSpentUsd.toFixed(2)} of $${config.tirion.nightCapUsd.toFixed(2)}${capNote}.`
   ];
 }
 
-function verifySection(verify, logFile) {
-  const marks = Object.entries(verify.checks)
-    .map(([name, passed]) => name + " " + (passed ? "✔" : "✘"))
-    .join(", ");
+/** The verify-log result, as proof the night ran without anyone at the keyboard. */
+function proofSection(verify, logFile, fmt) {
+  const mark = (passed) => (passed ? "✔" : "✘");
+  const { checks } = verify;
+  const span = verify.firstTs ? `${verify.duration} (${fmt.dateTime(verify.firstTs)} → ${fmt.dateTime(verify.lastTs)})` : verify.duration;
+  const gapAfter = verify.maxGapAfter ? ` (after ${fmt.dateTime(verify.maxGapAfter)})` : "";
   return [
-    "## Run log verification",
+    "## Unattended proof",
     "",
-    `\`${logFile}\``,
+    `**${verify.ok ? "PASS" : "FAIL"}**, from \`npm run verify-log\` over \`${logFile}\`.`,
     "",
-    `- ${verifySummaryLine(verify)}`,
-    `- Checks: ${marks} (minimum ${verify.minHours}h, longest allowed gap ${verify.maxGapMinutes}m).`
+    ...table(
+      ["Check", "Result", "Passed"],
+      [
+        ["Span of the run log", span, `${mark(checks.longEnough)} at least ${verify.minHours}h`],
+        ["Largest gap between entries", `${verify.maxGap}${gapAfter}`, `${mark(checks.noLongGaps)} at most ${verify.maxGapMinutes}m`],
+        ["Process restarts", `${verify.restarts} (each resumed from its last saved step)`, "—"],
+        ["Human inputs", String(verify.humanInputs), `${mark(checks.noHumanInput)} must be 0`],
+        ["Timestamps in order", checks.monotonic ? "yes" : "no", mark(checks.monotonic)],
+        ["Log entries", String(verify.entries), "—"]
+      ]
+    )
   ];
 }
 
 /** The whole report as Markdown; pure, so it is tested without a model or a disk. */
 export function buildReport({ night, items, notes, entries, config, logFile, narrative }) {
   const verify = verifyLog(entries);
+  const fmt = createTimeFormat({ timeZone: config.reportTimeZone, locale: config.reportLocale });
   const sections = [
-    summarySection(night, items, config),
+    narrative?.trim() ? ["## In short", "", narrative.trim()] : [],
+    summarySection(night, items, config, fmt),
     readySection(config, items),
+    fixedSection(config, items),
     needYouSection(config, items),
     skippedSection(items),
-    gateSection(config, items),
-    notesSection(notes),
-    narrative ? ["## The Reporter's notes", "", narrative.trim()] : [],
-    timelineSection(entries),
-    verifySection(verify, logFile)
+    notesSection(notes, fmt),
+    timelineSection(entries, fmt),
+    proofSection(verify, logFile, fmt)
   ];
   const body = sections.filter((section) => section.length > 0).map((section) => section.join("\n"));
   return [`**${headline(items, verify)}**`, "", `# Night Shift morning report`, "", ...body.flatMap((text) => [text, ""])].join("\n");
@@ -185,8 +366,9 @@ async function narrate(ctx, items) {
     id: "reporter",
     name: "Reporter",
     instructions:
-      "You write the short opening notes of a morning report about overnight dependency upgrades. " +
-      "In at most five bullet points, say what a maintainer should look at first and why. Use only the facts given. Never ask questions.",
+      "You write the short summary that opens a morning report about overnight dependency upgrades. " +
+      "In two to four sentences, say what happened overnight and what the maintainer should look at first and why. " +
+      "Use only the facts given, name packages exactly, and never ask questions.",
     model: ctx.model.id,
     tools: []
   });

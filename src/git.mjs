@@ -10,6 +10,21 @@ export function tail(text, limit = 6000) {
   return value.length > limit ? value.slice(-limit) : value;
 }
 
+/**
+ * The start of `text`, whitespace collapsed, cut on a word boundary to at most `limit` characters
+ * with an ellipsis: the opposite of `tail`, for messages whose point is in their first sentence.
+ */
+export function headWords(text, limit = 600) {
+  const value = String(text ?? "").replaceAll(/\s+/g, " ").trim();
+  if (value.length <= limit) return value;
+  const cut = value.slice(0, limit);
+  const space = cut.lastIndexOf(" ");
+  const kept = space > limit / 2 ? cut.slice(0, space) : cut;
+  let end = kept.length;
+  while (end > 0 && " ,;:.".includes(kept[end - 1])) end -= 1;
+  return `${kept.slice(0, end)}…`;
+}
+
 export function git(ctx, args, options = {}) {
   return ctx.exec.run("git", args, { cwd: ctx.config.targetDir, ...options });
 }

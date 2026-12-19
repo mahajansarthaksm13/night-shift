@@ -1,5 +1,10 @@
+import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+// Omega's file stores encrypt with a key from ~/.omega unless OMEGA_STORE_KEY is set: the tests use
+// a throwaway key, so they never touch the user's Omega home.
+process.env.OMEGA_STORE_KEY ||= randomBytes(32).toString("base64");
 
 /**
  * A scripted stand-in for git, npm and tirion in a target repository. Every call is appended to
@@ -93,7 +98,7 @@ export function testConfig(dir, overrides = {}) {
     maxFixAttempts: 3,
     testTimeoutMs: 60_000,
     fixerEngine: "off",
-    tirion: { bin: "tirion", timeoutSeconds: 600, nightCapUsd: 5, callCapUsd: 1.5, shellSandbox: "required" },
+    tirion: { bin: "tirion", passEnv: [], timeoutSeconds: 600, nightCapUsd: 5, callCapUsd: 1.5, shellSandbox: "required" },
     openPullRequests: false,
     github: { token: undefined, repo: undefined, apiUrl: "https://api.github.com" },
     sonar: { hostUrl: "https://sonarcloud.io", projectKey: undefined, token: undefined },

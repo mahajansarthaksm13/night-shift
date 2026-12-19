@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { nextMorning, sleep } from "../src/clock.mjs";
 import { configProblems, loadConfig } from "../src/config.mjs";
+import { createTimeFormat, formatSeconds, zoneLabel } from "../src/time-format.mjs";
 import { formatDuration, verifyLog, verifySummaryLine } from "../src/verify-log.mjs";
 
 test("defaults are safe and complete", () => {
@@ -31,6 +32,18 @@ test("bad values are refused with the variable's name", () => {
   assert.throws(() => loadConfig({ FIXER_ENGINE: "magic" }), /FIXER_ENGINE/);
   assert.throws(() => loadConfig({ TARGET_GITHUB_REPO: "not a repo" }), /TARGET_GITHUB_REPO/);
   assert.equal(loadConfig({ MAX_FIX_ATTEMPTS: "9" }).maxFixAttempts, 3);
+});
+
+test("report times are local, with the zone people say", () => {
+  const ist = createTimeFormat({ timeZone: "Asia/Kolkata" });
+  assert.equal(ist.time("2026-12-19T08:21:00.000Z"), "1:51 PM IST");
+  assert.equal(ist.dateTime("2026-12-19T20:00:00.000Z"), "Sun, Dec 20, 1:30 AM IST");
+  assert.equal(createTimeFormat({ timeZone: "America/New_York" }).time("2026-12-19T08:21:00.000Z"), "3:21 AM EST");
+  assert.equal(ist.time("not a time"), "not a time");
+  assert.equal(zoneLabel(new Date("2026-12-19T00:00:00Z"), "Asia/Kathmandu"), "GMT+5:45", "an offset when no English locale abbreviates the zone");
+  assert.deepEqual([formatSeconds(51_000), formatSeconds(247_000), formatSeconds(3_900_000)], ["51 s", "4 min 07 s", "1 h 05 min"]);
+  assert.equal(loadConfig({ REPORT_TIME_ZONE: "Asia/Kolkata" }).reportTimeZone, "Asia/Kolkata");
+  assert.throws(() => loadConfig({ REPORT_TIME_ZONE: "Mars/Olympus" }), /REPORT_TIME_ZONE/);
 });
 
 test("the deadline is the next morning time after the start", () => {

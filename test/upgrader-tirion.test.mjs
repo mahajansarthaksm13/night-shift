@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { after, test } from "node:test";
-import { echoModel } from "@future-agi/omega-core";
-import { callBudget, findNumber, parseResultJson, tirionArgs, workdirProblem } from "../src/agents/tirion-fixer.mjs";
-import { runUpgrade } from "../src/agents/upgrader.mjs";
+import { echoModel, FileSubagentSessionStore } from "@future-agi/omega-core";
+import {
+  callBudget,
+  findNumber,
+  fixtureSandbox,
+  parseResultJson,
+  sessionStorePath,
+  tirionArgs,
+  tirionProfile,
+  workdirProblem
+} from "../src/agents/tirion-fixer.mjs";
+import { FIX_VERIFIED, runUpgrade } from "../src/agents/upgrader.mjs";
 import { readRunLog, RunLog } from "../src/run-log.mjs";
 import { StateStore } from "../src/store.mjs";
 import { createFakeExec, fakeClock, readEffects, testConfig } from "./helpers/fake-env.mjs";
@@ -28,26 +37,38 @@ function setup({ behavior, tirion, config: overrides = {} }) {
   store.createNight({ id: "n1", startedAt: "2026-12-19T22:00:00.000Z", deadline: "2026-12-20T06:00:00.000Z" });
   store.enqueue("n1", [GAMMA]);
   const calls = [];
-  const exec = createFakeExec(dir, {
-    behavior,
-    tirion: (args, options) => {
-      calls.push({ args, options });
-      return tirion(args, options);
+  const exec = createFakeExec(dir, { behavior });
+  // A stand-in for Omega's LocalSandbox: the supervisor hands it the command it would spawn.
+  const tirionSandbox = (sandboxConfig) => ({
+    mode: "local",
+    root: sandboxConfig.targetDir,
+    run: async (command) => {
+      const options = { cwd: resolve(sandboxConfig.targetDir, command.cwd), env: command.env, input: command.stdin, timeoutMs: command.timeoutMs };
+      calls.push({ command: command.command, args: command.args, options });
+      const reply = await tirion(command.args, options);
+      return { exitCode: reply.code, stdout: reply.stdout, stderr: reply.stderr, timedOut: false };
     }
   });
   const log = new RunLog({ runsDir: config.runsDir, nightId: "n1" });
-  const ctx = { config, store, exec, model: echoModel(), modelLive: false, clock: fakeClock("2026-12-19T22:00:00Z"), log, nightId: "n1" };
+  const ctx = { config, store, exec, tirionSandbox, model: echoModel(), modelLive: false, clock: fakeClock("2026-12-19T22:00:00Z"), log, nightId: "n1" };
   return { dir, ctx, store, calls, log };
 }
 
-test("a failing upgrade is fixed by a headless Tirion call, which is logged with its cost", async () => {
+test("a failing upgrade is fixed by a supervised headless Tirion session, logged with its cost", async () => {
   const behavior = { gamma: "fail" };
   const { dir, ctx, store, calls, log } = setup({
     behavior,
+    // As in a real night: the fix works, but Tirion's own in-sandbox test check failed, so it says incomplete.
     tirion: () => {
       behavior.gamma = "pass";
-      const result = { exit_code: 0, exit_classification: "success", outcome: { status: "completed" }, session_id: "s1", cost: { estimated_usd_micros: 420_000 } };
-      return { code: 0, stdout: JSON.stringify(result), stderr: "" };
+      const result = {
+        exit_code: 1,
+        exit_classification: "incomplete",
+        outcome: { status: "incomplete", reason: "recovery_exhausted" },
+        session_id: "s1",
+        usage: { turn: { estimated_usd_micros: 420_000 } }
+      };
+      return { code: 1, stdout: JSON.stringify(result), stderr: "" };
     }
   });
   const item = await runUpgrade(ctx, store.item("n1", "gamma", "3.0.0"));
@@ -56,8 +77,10 @@ test("a failing upgrade is fixed by a headless Tirion call, which is logged with
   assert.equal(store.night("n1").tirionSpentUsd, 0.42);
 
   assert.equal(calls.length, 1);
-  const [{ args, options }] = calls;
+  const [{ command, args, options }] = calls;
+  assert.equal(command, "tirion");
   assert.equal(options.cwd, ctx.config.targetDir);
+  assert.equal(options.timeoutMs, 660_000, "Tirion's own 10-minute --timeout, plus a minute before the supervisor kills it");
   assert.equal(args[args.indexOf("-C") + 1], ctx.config.targetDir);
   assert.equal(args[args.indexOf("--prompt-permission-mode") + 1], "fail-on-ask");
   assert.equal(args[args.indexOf("--access") + 1], "workspace");
@@ -67,9 +90,26 @@ test("a failing upgrade is fixed by a headless Tirion call, which is logged with
   assert.equal(options.env.TIRION_SESSION_COST_CAP_USD, "1.50");
   assert.match(options.input, /gamma was upgraded from 2\.0\.0 to 3\.0\.0/);
 
-  const finished = readRunLog(log.path).find((entry) => entry.event === "tirion.call.finished");
+  const entries = readRunLog(log.path);
+  const started = entries.find((entry) => entry.event === "tirion.call.started");
+  const finished = entries.find((entry) => entry.event === "tirion.call.finished");
   assert.equal(finished.costUsd, 0.42);
   assert.equal(finished.sessionId, "s1");
+  assert.equal(finished.status, "failed", "the supervisor records Tirion's exit 1");
+  assert.equal(finished.outcomeReason, "recovery_exhausted");
+  assert.equal(finished.supervisorSessionId, started.supervisorSessionId);
+
+  // Our own test run decides: the fix is recorded and logged as verified.
+  assert.equal(item.detail.fix_1.verdict, FIX_VERIFIED);
+  const verified = entries.find((entry) => entry.event === "fix.verified");
+  assert.equal(verified.verdict, "fixed (tests verified by Gatekeeper)");
+  assert.equal(verified.fixerOutcome, "incomplete");
+
+  // The supervisor kept the session in its store.
+  const sessions = await new FileSubagentSessionStore(sessionStorePath(ctx.config)).list();
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].profileId, "tirion-fixer");
+  assert.equal(sessions[0].id, started.supervisorSessionId);
   const tests = readEffects(dir).filter((effect) => effect.command === "npm" && effect.args[0] === "test");
   assert.equal(tests.length, 2, "test_0 failed, test_1 passed, test_2 and test_3 had nothing to do");
 });
@@ -79,13 +119,21 @@ test("the night cost cap stops Tirion and becomes a report entry", async () => {
     behavior: { gamma: "fail" },
     config: { tirion: { bin: "tirion", timeoutSeconds: 600, nightCapUsd: 0.5, callCapUsd: 1.5, shellSandbox: "required" } },
     // No cost in the result and no session: the call is charged its whole budget.
-    tirion: () => ({ code: 1, stdout: "not json", stderr: "" })
+    tirion: (args) => {
+      const said = `I changed nothing because the fix needs a sanitizer dependency. ${"Details follow here. ".repeat(60)}END-OF-MESSAGE`;
+      writeFileSync(args[args.indexOf("--output-last-message") + 1], said);
+      return { code: 1, stdout: "not json", stderr: "" };
+    }
   });
   const item = await runUpgrade(ctx, store.item("n1", "gamma", "3.0.0"));
   assert.equal(calls.length, 1);
   assert.equal(calls[0].options.env.TIRION_SESSION_COST_CAP_USD, "0.50");
   assert.equal(item.status, "needs_human");
   assert.match(item.reason, /after 1 fix attempt/);
+  // The fixer's message keeps its start, cut at the end on a word boundary.
+  assert.match(item.reason, /fixer said: I changed nothing because the fix needs a sanitizer dependency\./);
+  assert.doesNotMatch(item.reason, /END-OF-MESSAGE/);
+  assert.match(item.reason, / (Details|follow|here)…$/, "cut after a whole word");
   assert.equal(store.night("n1").tirionSpentUsd, 0.5);
   assert.ok(store.night("n1").tirionCapHitAt);
   assert.equal(store.notes("n1")[0].kind, "cost_cap");
@@ -98,6 +146,35 @@ test("Tirion is never started outside a separate fixture checkout", async () => 
   const item = await runUpgrade(ctx, store.item("n1", "gamma", "3.0.0"));
   assert.equal(calls.length, 0);
   assert.match(item.reason, /no fix attempted: Tirion not started: TARGET_REPO_DIR is inside the night-shift project/);
+});
+
+test("the Omega sandbox keeps the parent's secrets from Tirion and runs only the Tirion binary", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "night-shift-sandbox-"));
+  roots.push(dir);
+  const config = testConfig(dir);
+  config.tirion = { ...config.tirion, bin: process.execPath, passEnv: ["NS_TIRION_HOME"] };
+  process.env.NS_TIRION_HOME = "visible";
+  process.env.GITHUB_TOKEN_NS_TEST = "ghp_secret";
+  const sandbox = fixtureSandbox(config);
+  try {
+    const script = "process.stdout.write(JSON.stringify({ home: process.env.NS_TIRION_HOME ?? null, token: process.env.GITHUB_TOKEN_NS_TEST ?? null, cap: process.env.TIRION_SESSION_COST_CAP_USD ?? null, cwd: process.cwd() }))";
+    const seen = await sandbox.run({ command: process.execPath, args: ["-e", script], cwd: ".", env: { TIRION_SESSION_COST_CAP_USD: "1.50" }, timeoutMs: 20_000 });
+    assert.equal(seen.exitCode, 0, seen.stderr);
+    const env = JSON.parse(seen.stdout);
+    assert.deepEqual([env.home, env.token, env.cap], ["visible", null, "1.50"]);
+    assert.equal(resolve(env.cwd).toLowerCase(), resolve(config.targetDir).toLowerCase());
+    await assert.rejects(async () => {
+      const other = await sandbox.run({ command: "git", args: ["--version"], cwd: ".", timeoutMs: 20_000 });
+      if (other.exitCode !== 0) throw new Error(other.stderr);
+    });
+  } finally {
+    delete process.env.NS_TIRION_HOME;
+    delete process.env.GITHUB_TOKEN_NS_TEST;
+    sandbox.dispose?.();
+  }
+  const profile = tirionProfile(config, join(dir, "last.txt"), 0.8);
+  assert.equal(profile.env.TIRION_SESSION_COST_CAP_USD, "0.80");
+  assert.equal(profile.cwd, ".");
 });
 
 test("work-directory rules", () => {

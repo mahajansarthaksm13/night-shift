@@ -4,11 +4,33 @@ import { git, tail } from "../git.mjs";
 import { gitAuthEnv } from "../github.mjs";
 import { gateUrl, pullRequestGate, sonarConfigured } from "../sonarcloud.mjs";
 
+
 const AGENT = "gatekeeper";
 const ITEM_ARGS = { name: "{{input.name}}", target: "{{input.target}}" };
 const ITEM_SCHEMA = { name: "string", target: "string" };
 
 const subjectOf = (item) => `${item.name}@${item.target}`;
+/** Retries of one gate poll after a network failure, and the first wait; each wait doubles. */
+export const GATE_POLL_RETRIES = 3;
+export const GATE_RETRY_BASE_MS = 2_000;
+
+/** Node's fetch rejects with `TypeError: fetch failed` when the request never got a response. */
+const isFetchFailure = (error) => String(error?.message ?? "").toLowerCase().includes("fetch failed");
+
+/** One gate poll, retried with backoff (2 s, 4 s, 8 s) while the network fails; other errors are not retried. */
+async function fetchGate(ctx, item) {
+  for (let retry = 0; retry <= GATE_POLL_RETRIES; retry += 1) {
+    try {
+      return await pullRequestGate(ctx.config.sonar, item.prNumber, ctx.fetch);
+    } catch (error) {
+      if (!isFetchFailure(error) || retry === GATE_POLL_RETRIES) throw error;
+      const delayMs = GATE_RETRY_BASE_MS * 2 ** retry;
+      ctx.log.write(AGENT, subjectOf(item), "gate.poll_retry", { pr: item.prNumber, retry: retry + 1, delayMs, error: tail(error.message, 200) });
+      await ctx.clock.sleep(delayMs);
+    }
+  }
+  throw new Error("unreachable");
+}
 
 function prBody(item) {
   return [
@@ -137,7 +159,7 @@ async function pollOne(ctx, item) {
   }
   let gate;
   try {
-    gate = await pullRequestGate(ctx.config.sonar, item.prNumber, ctx.fetch);
+    gate = await fetchGate(ctx, item);
   } catch (error) {
     ctx.log.write(AGENT, subject, "gate.poll_failed", { pr: item.prNumber, error: tail(error.message, 300) });
     settleUnresolved(ctx, item, { status: "PENDING" });
