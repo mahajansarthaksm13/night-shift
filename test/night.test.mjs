@@ -61,7 +61,7 @@ test("a short night opens PRs, waits for gates in watch mode, follows new commit
     const status = polls < 3 ? "NONE" : "OK";
     return { status: 200, ok: true, json: async () => ({ projectStatus: { status, conditions: [] } }) };
   };
-  const { deps: d } = deps(
+  const { dir, deps: d } = deps(
     { behavior: { alpha: "pass", beta: "pass", gamma: "fail" }, baseSha: () => sha },
     {
       openPullRequests: true,
@@ -80,6 +80,8 @@ test("a short night opens PRs, waits for gates in watch mode, follows new commit
   assert.ok(entries.some((e) => e.event === "watch.base_moved" && e.newCommits === 2));
   assert.ok(entries.some((e) => e.event === "heartbeat"));
   assert.equal(d.store.night(result.nightId).baseSha, "sha-new");
+  const gitCalls = readEffects(dir).filter((e) => e.command === "git").map((e) => e.args.join(" "));
+  assert.equal(gitCalls.find((call) => call.startsWith("fetch")), "fetch --prune origin", "preflight prunes stale tracking refs first");
   const report = readFileSync(d.config.reportPath, "utf8");
   assert.match(report.split("\n")[0], /^\*\*2 PRs ready · 1 need you · 0 broken · 2h 00m unattended\*\*$/);
   assert.match(report, /\[OK\]\(https:\/\/sonarcloud\.io\/summary\/new_code\?id=k&pullRequest=1\)/);

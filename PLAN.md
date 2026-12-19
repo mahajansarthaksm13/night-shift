@@ -26,7 +26,7 @@ The recipes import `@omega/core`. This project imports only `@future-agi/omega-*
 | Scout | `agent()` + workflow `scout` (tool steps) | `npm outdated --json --long`, ranks risk patch < minor < major (below 1.0 one level riskier), and queues items in SQLite. Prerelease, downgrade, non-semver and not-installed items are skipped with a reason. |
 | Upgrader | `agent()` + workflow `upgrade` (tool steps) | One package per branch `night-shift/<pkg>-<version>`: bump, install, test. On failure, **Tirion** runs headlessly as the code fixer (max 3 tries, each its own checkpointed step and re-test). Still failing: roll back and mark `needs_human`. |
 | Gatekeeper | `agent()` + workflow `gate` (tool steps) + polling | Pushes the branch with `GITHUB_TOKEN` (git config variables, never the command line) and opens a **draft** PR through the GitHub REST API. The fixture's CI analyses the PR in SonarQube Cloud; the Gatekeeper polls `api/qualitygates/project_status?pullRequest=N` and marks the PR ready (GraphQL `markPullRequestReadyForReview`) only when tests passed **and** the gate is `OK`. A red gate, no result within `GATE_TIMEOUT_MINUTES`, or a missing config leaves the PR a draft, with a report entry. |
-| Reporter | `agent()` for an optional narrative + deterministic Markdown | `MORNING_REPORT.md` opens with a one-line headline, e.g. `5 PRs ready · 2 need you · 0 broken · 6h 41m unattended`. Then: an optional model-written "In short" narrative (with `OMEGA_MODEL_*` set), summary, PRs ready to merge with each PR's SonarQube gate link (one table), fixed overnight by Tirion (src/ diff, cost, duration, what was verified), needs you (the full reason from its start, plus suggested next steps), skipped by the Scout, ambiguous cases, about 8 key moments with the full timeline folded in `<details>`, and the unattended proof (span, largest gap, restarts, human inputs). All times are local (`REPORT_TIME_ZONE`, e.g. "1:51 PM IST"). |
+| Reporter | `agent()` for an optional narrative + deterministic Markdown | `MORNING_REPORT.md` opens with a one-line headline, e.g. `5 PRs ready · 2 need you · 0 broken · 6h 41m unattended`. Then: an optional model-written "In short" narrative (with `OMEGA_MODEL_*` set), summary, PRs ready to merge with each PR's SonarQube gate link (one table), fixed overnight by Tirion (src/ diff, cost, duration, what was verified), needs you (the full reason from its start, plus suggested next steps), skipped by the Scout, ambiguous cases, about 8 key moments with the full timeline folded in `<details>`, and the unattended proof (span, largest gap, restarts, human inputs). All times are local (`REPORT_TIME_ZONE`, e.g. "1:51 PM IST"). The narrative must be at most 4 sentences and 80 words of plain prose, quoting errors exactly and naming a repeated error once with its count; a reply that breaks these limits is replaced by a deterministic one-paragraph summary (`narrative.rejected` in the run log). |
 
 How the headline counts:
 
@@ -107,7 +107,9 @@ When it passes after a fix, the fix is recorded as `fixed (tests verified by Gat
 ## Night loop
 
 1. **Preflight**, once per night. The checkout must be outside this project and clean. Then it checks
-   out the base branch, fetches, records the base sha, and runs `npm ci` and `npm test` on the base
+   out the base branch, runs `git fetch --prune <remote>` (the Gatekeeper runs it again before each
+   push, because a tracking ref left by a branch deleted on GitHub makes `--force-with-lease` refuse
+   with "stale info"), records the base sha, and runs `npm ci` and `npm test` on the base
    branch. Any failure becomes a report entry, and the night goes straight to the report.
 2. **Scout**, then each item in risk order: upgrade, then (if the tests passed) gate.
 3. **Watch mode** when the queue is empty, every `WATCH_INTERVAL_MINUTES` (30):

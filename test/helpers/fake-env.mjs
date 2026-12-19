@@ -11,7 +11,7 @@ process.env.OMEGA_STORE_KEY ||= randomBytes(32).toString("base64");
  * `effects.jsonl` (with the branch it ran on), so a test can count what ran across processes.
  * `behavior[pkg]` decides `npm test` on that package's branch: "pass", "fail" or "hang".
  */
-export function createFakeExec(dir, { outdated = {}, behavior = {}, tirion, dirty = () => false, baseSha = () => "sha-base" } = {}) {
+export function createFakeExec(dir, { outdated = {}, behavior = {}, tirion, dirty = () => false, baseSha = () => "sha-base", gitOverride } = {}) {
   const effectsFile = join(dir, "effects.jsonl");
   const stateFile = join(dir, "fake-git.json");
   const readState = () => (existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : { branch: "main" });
@@ -46,7 +46,7 @@ export function createFakeExec(dir, { outdated = {}, behavior = {}, tirion, dirt
     async run(command, args, options = {}) {
       const branch = readState().branch;
       appendFileSync(effectsFile, `${JSON.stringify({ command, args, branch, input: options.input ? "yes" : undefined })}\n`);
-      if (command === "git") return { code: 0, stdout: gitResult(args), stderr: "" };
+      if (command === "git") return gitOverride?.(args) ?? { code: 0, stdout: gitResult(args), stderr: "" };
       if (command === "npm") return npmResult(args, branch);
       if (tirion) return tirion(args, options);
       return { code: 127, stdout: "", stderr: `${command}: not found` };

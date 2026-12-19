@@ -26,7 +26,10 @@ export async function runDurableWorkflow({ store, nightId, key, workflow, input,
   for (const definition of tools) registry.register(definition);
   const runtime = new OmegaRuntime({ tools: registry, providers: new ProviderRegistry().register(model) });
 
+  // The last step failure, so the caller can store the real error instead of pointing at the log.
+  let failure;
   const onEvent = (event) => {
+    if (event.kind === "workflow.step.failed") failure = { step: event.nodeId, error: event.error };
     if (event.kind === "workflow.checkpointed" && event.checkpoint) {
       store.saveCheckpoint(key, nightId, event.workflowRunId, event.checkpoint);
       log.write(agent, key, "checkpoint.saved", {
@@ -50,5 +53,6 @@ export async function runDurableWorkflow({ store, nightId, key, workflow, input,
     result = await runner.run(workflow, { input });
   }
   log.write(agent, key, "workflow.ended", { status: result.status, workflowRunId: result.id });
-  return { status: result.status, replayed: false, error: result.statusReason };
+  if (result.status === "succeeded") return { status: result.status, replayed: false };
+  return { status: result.status, replayed: false, error: failure?.error ?? result.statusReason, failedStep: failure?.step };
 }

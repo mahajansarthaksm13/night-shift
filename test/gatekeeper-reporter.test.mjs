@@ -7,7 +7,7 @@ import { echoModel } from "@future-agi/omega-core";
 import { scriptedModel } from "@future-agi/omega-core/testing";
 import { readFileSync } from "node:fs";
 import { GATE_POLL_RETRIES, openGate, pollGates } from "../src/agents/gatekeeper.mjs";
-import { buildReport, headline, publishReport } from "../src/agents/reporter.mjs";
+import { buildReport, fallbackNarrative, headline, narrativeProblems, publishReport } from "../src/agents/reporter.mjs";
 import { RunLog, readRunLog } from "../src/run-log.mjs";
 import { StateStore } from "../src/store.mjs";
 import { createFakeExec, fakeClock, readEffects, testConfig } from "./helpers/fake-env.mjs";
@@ -154,6 +154,70 @@ test("with a live model, the Reporter's Omega agent opens the report with a narr
   const shown = JSON.stringify(model.requests[0].messages);
   assert.match(shown, /gamma/);
   assert.match(shown, /needs_human/);
+});
+
+test("an overlong, speculative narrative is replaced by a deterministic one-paragraph summary", async () => {
+  const { ctx, store, log } = setup({});
+  store.updateItem("n1", "alpha", "1.0.1", { status: "ready", prNumber: 7, prUrl: "https://github.com/me/fixture/pull/7", gate: "OK" });
+  for (const name of ["beta", "gamma"]) {
+    const target = name === "beta" ? "1.3.0" : "3.0.0";
+    const branch = `night-shift/${name}-${target}`;
+    store.updateItem("n1", name, target, {
+      status: "error",
+      reason: `tests passed, but pushing the branch failed: ! [rejected] ${branch} -> ${branch} (stale info)`
+    });
+  }
+  const rambling = [
+    "## Overnight summary",
+    "",
+    "- alpha is ready.",
+    "- beta and gamma failed, probably because GitHub was having an outage or the token expired.",
+    "",
+    `${"This likely means the remote was reorganised overnight and more failures may follow. ".repeat(6)}`,
+    "```",
+    "git push --force",
+    "```"
+  ].join("\n");
+  const model = scriptedModel({ id: "rambling", turns: [rambling] });
+  Object.assign(ctx, { model, modelLive: true });
+  const report = readFileSync((await publishReport(ctx)).path, "utf8");
+
+  const system = JSON.stringify(model.requests[0].messages);
+  assert.match(system, /at most 4 sentences and at most 80 words/);
+  assert.match(system, /quote it exactly/);
+  assert.match(system, /Never guess/);
+  const facts = JSON.parse(model.requests[0].messages.find((message) => message.role === "user").content);
+  assert.deepEqual(
+    facts.repeatedErrors.map(({ count, packages }) => ({ count, packages })),
+    [{ count: 2, packages: ["beta", "gamma"] }],
+    "the model is given the repeated error once, with its count"
+  );
+
+  const short = report.slice(report.indexOf("## In short\n\n") + 13, report.indexOf("\n\n## Summary"));
+  assert.doesNotMatch(short, /probably|likely|outage|Overnight summary|git push --force/);
+  assert.equal(
+    short,
+    "Overnight the Night Shift considered 3 upgrade(s): 1 ready to merge, 2 broken. " +
+      "2 packages (beta, gamma) failed with the same error, first beta: " +
+      "\"tests passed, but pushing the branch failed: ! [rejected] night-shift/beta-1.3.0 -> night-shift/beta-1.3.0 (stale info)\". " +
+      "Details and next steps are in the sections below."
+  );
+  assert.deepEqual(narrativeProblems(short), []);
+  const rejected = readRunLog(log.path).find((entry) => entry.event === "narrative.rejected");
+  assert.ok(rejected.problems.some((problem) => /words \(limit 80\)/.test(problem)));
+  assert.ok(rejected.problems.includes("heading") && rejected.problems.includes("list") && rejected.problems.includes("code block"));
+});
+
+test("narrative limits: sentences, words, headings, lists, code blocks and paragraphs", () => {
+  assert.deepEqual(narrativeProblems("alpha is ready. beta failed with \"Error: x. y. z. w.\" once."), [], "full stops inside a quoted error do not count");
+  assert.deepEqual(narrativeProblems("One. Two. Three. Four. Five."), ["5 sentences (limit 4)"]);
+  assert.deepEqual(narrativeProblems("word ".repeat(81)), ["81 words (limit 80)"]);
+  assert.deepEqual(narrativeProblems("First paragraph.\n\nSecond paragraph."), ["more than one paragraph"]);
+  assert.deepEqual(narrativeProblems("1. one thing"), ["list"]);
+  assert.deepEqual(narrativeProblems("   "), ["empty"]);
+  const long = fallbackNarrative([{ name: "a", target: "2.0.0", status: "needs_human", reason: "word ".repeat(200) }]);
+  assert.deepEqual(narrativeProblems(long), [], "the fallback always fits the limits");
+  assert.equal(fallbackNarrative([]), "Overnight the Night Shift considered 0 upgrade(s). Details and next steps are in the sections below.");
 });
 
 test("a failing model leaves the report without a narrative", async () => {

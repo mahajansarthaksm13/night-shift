@@ -1,9 +1,9 @@
 import { agent, defineWorkflow, inputStep, outputStep, tool, toolStep } from "@future-agi/omega-core";
 import { runDurableWorkflow } from "../durable-workflow.mjs";
-import { git, tail } from "../git.mjs";
+import { fetchPrune, git, tail } from "../git.mjs";
 import { gitAuthEnv } from "../github.mjs";
+import { redact } from "../run-log.mjs";
 import { gateUrl, pullRequestGate, sonarConfigured } from "../sonarcloud.mjs";
-
 
 const AGENT = "gatekeeper";
 const ITEM_ARGS = { name: "{{input.name}}", target: "{{input.target}}" };
@@ -44,6 +44,9 @@ function prBody(item) {
 
 async function pushBranch(ctx, { name, target }) {
   const item = ctx.store.item(ctx.nightId, name, target);
+  // Drop tracking refs of branches deleted on the remote, or the lease below refuses with "stale info".
+  const fetched = await fetchPrune(ctx);
+  if (fetched.code !== 0) ctx.log.write(AGENT, subjectOf(item), "fetch.failed", { error: tail(fetched.stderr, 300) });
   const push = await git(ctx, ["push", "--force-with-lease", ctx.config.remote, `${item.branch}:${item.branch}`], {
     env: gitAuthEnv(ctx.config.github.token),
     timeoutMs: 300_000
@@ -99,6 +102,15 @@ const gateWorkflow = defineWorkflow({
   ]
 }).workflow;
 
+const FAILED_STEP = { push_branch: "pushing the branch", open_draft_pr: "opening the PR" };
+
+/** The item's reason when the gate workflow failed: which step, and the tail of git's or GitHub's own error. */
+export function gateFailureReason(ctx, outcome) {
+  const what = FAILED_STEP[outcome.failedStep] ?? "pushing or opening the PR";
+  const error = outcome.error ? tail(redact(String(outcome.error), ctx.config.secrets ?? []).trim(), 600) : `workflow ${outcome.status} with no error text`;
+  return `tests passed, but ${what} failed: ${error}`;
+}
+
 /** Takes an item whose tests passed to a draft PR, or records why it cannot. */
 export async function openGate(ctx, item) {
   if (!ctx.config.openPullRequests) {
@@ -121,10 +133,7 @@ export async function openGate(ctx, item) {
     agent: AGENT
   });
   if (outcome.status !== "succeeded") {
-    ctx.store.updateItem(ctx.nightId, item.name, item.target, {
-      status: "error",
-      reason: `tests passed, but pushing or opening the PR failed: ${outcome.error ?? "see run log"}`
-    });
+    ctx.store.updateItem(ctx.nightId, item.name, item.target, { status: "error", reason: gateFailureReason(ctx, outcome) });
   }
   return ctx.store.item(ctx.nightId, item.name, item.target);
 }

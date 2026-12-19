@@ -4,7 +4,7 @@ import { runScout } from "./agents/scout.mjs";
 import { workdirProblem } from "./agents/tirion-fixer.mjs";
 import { runUpgrade } from "./agents/upgrader.mjs";
 import { nextMorning } from "./clock.mjs";
-import { baseSha, git, isClean, npm, returnToBase, tail } from "./git.mjs";
+import { baseSha, fetchPrune, git, isClean, npm, returnToBase, tail } from "./git.mjs";
 import { gitAuthEnv } from "./github.mjs";
 import { RunLog } from "./run-log.mjs";
 
@@ -55,7 +55,8 @@ async function preflight(ctx) {
   if (!(await isClean(ctx))) return fail(ctx, ["the target checkout has uncommitted changes; the night shift will not touch it"]);
   const checkout = await git(ctx, ["checkout", ctx.config.baseBranch]);
   if (checkout.code !== 0) return fail(ctx, [`cannot check out ${ctx.config.baseBranch}: ${tail(checkout.stderr, 300)}`]);
-  await fetchBase(ctx);
+  const fetched = await fetchPrune(ctx);
+  if (fetched.code !== 0) ctx.log.write(AGENT, "git", "fetch.failed", { error: tail(fetched.stderr, 300) });
   ctx.store.updateNight(ctx.nightId, { baseSha: await baseSha(ctx) });
   const baseProblem = await installAndTestBase(ctx);
   if (baseProblem) return fail(ctx, [baseProblem]);

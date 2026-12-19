@@ -1,4 +1,5 @@
 /** Git and npm helpers that run in the target repository through the injected command runner. */
+import { gitAuthEnv } from "./github.mjs";
 
 export function branchName(prefix, name, target) {
   const slug = `${name.replace(/^@/, "")}-${target}`.replaceAll(/[^A-Za-z0-9._-]+/g, "-");
@@ -31,6 +32,15 @@ export function git(ctx, args, options = {}) {
 
 export function npm(ctx, args, options = {}) {
   return ctx.exec.run("npm", args, { cwd: ctx.config.targetDir, ...options });
+}
+
+/**
+ * `git fetch --prune <remote>`: updates every remote-tracking ref and drops the ones whose branch was
+ * deleted on the remote. A stale tracking ref makes `push --force-with-lease` refuse ("stale info").
+ */
+export function fetchPrune(ctx) {
+  const env = ctx.config.github?.token ? gitAuthEnv(ctx.config.github.token) : {};
+  return git(ctx, ["fetch", "--prune", ctx.config.remote], { env, timeoutMs: 300_000 });
 }
 
 export async function gitOk(ctx, args) {

@@ -360,22 +360,126 @@ export function buildReport({ night, items, notes, entries, config, logFile, nar
   return [`**${headline(items, verify)}**`, "", `# Night Shift morning report`, "", ...body.flatMap((text) => [text, ""])].join("\n");
 }
 
+export const NARRATIVE_LIMITS = { sentences: 4, words: 80 };
+
+export const NARRATIVE_INSTRUCTIONS = [
+  "You write the opening paragraph of a morning report about overnight npm dependency upgrades.",
+  `Write at most ${NARRATIVE_LIMITS.sentences} sentences and at most ${NARRATIVE_LIMITS.words} words, as plain prose in one paragraph:`,
+  "no headings, no lists, no code blocks.",
+  "State only facts present in the JSON you are given. When you mention an error, quote it exactly as given.",
+  "Never guess or explain causes, and never speculate about what will happen.",
+  "If the same error appears for several packages (see repeatedErrors), mention it once, with its count.",
+  "Never ask questions."
+].join(" ");
+
+const PROBLEM_STATUS = (item) => NEED_YOU.has(item.status) || item.status === "error";
+
+/** A reason with the item's own branch, name and version taken out, so the same error groups across packages. */
+function errorKey(item) {
+  let key = String(item.reason ?? "");
+  for (const [value, mark] of [[item.branch, "<branch>"], [item.name, "<package>"], [item.target, "<version>"]]) {
+    if (value) key = key.split(value).join(mark);
+  }
+  return key;
+}
+
+/** Problem items grouped by their error, most frequent first; `error` is the first item's exact reason. */
+export function errorGroups(items) {
+  const groups = new Map();
+  for (const item of items.filter((candidate) => PROBLEM_STATUS(candidate) && candidate.reason)) {
+    const key = errorKey(item);
+    const group = groups.get(key) ?? { error: item.reason, count: 0, packages: [] };
+    group.count += 1;
+    group.packages.push(item.name);
+    groups.set(key, group);
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count || a.packages[0].localeCompare(b.packages[0]));
+}
+
+function sentenceCount(text) {
+  // Quoted errors may hold full stops of their own; they do not end the narrative's sentences.
+  const unquoted = text.replaceAll(/"[^"\n]*"/g, '""').replaceAll(/`[^`\n]*`/g, "``");
+  let count = 0;
+  for (let index = 0; index < unquoted.length; index += 1) {
+    const next = unquoted[index + 1];
+    if (".!?".includes(unquoted[index]) && (next === undefined || next.trim() === "")) count += 1;
+  }
+  return Math.max(1, count);
+}
+
+/** Why a model-written narrative breaks the limits; empty when it may be used as it is. */
+export function narrativeProblems(text) {
+  const value = String(text ?? "").trim();
+  if (!value) return ["empty"];
+  const problems = [];
+  const words = value.split(/\s+/).length;
+  if (words > NARRATIVE_LIMITS.words) problems.push(`${words} words (limit ${NARRATIVE_LIMITS.words})`);
+  if (value.includes("```") || value.includes("~~~")) problems.push("code block");
+  const sentences = sentenceCount(value);
+  if (sentences > NARRATIVE_LIMITS.sentences) problems.push(`${sentences} sentences (limit ${NARRATIVE_LIMITS.sentences})`);
+  const lines = value.split("\n").map((line) => line.trim());
+  if (lines.some((line) => line.startsWith("#"))) problems.push("heading");
+  if (lines.some((line) => /^(?:[-*+]|\d+[.)])\s/.test(line))) problems.push("list");
+  if (lines.includes("")) problems.push("more than one paragraph");
+  return problems;
+}
+
+/** The one-paragraph summary used when the model's reply breaks the limits: counts and the top error, quoted. */
+export function fallbackNarrative(items) {
+  const count = (test) => items.filter(test).length;
+  const parts = [
+    [count((item) => item.status === "ready"), "ready to merge"],
+    [count((item) => NEED_YOU.has(item.status)), "need you"],
+    [count((item) => item.status === "error"), "broken"],
+    [count((item) => item.status === "skipped"), "skipped"]
+  ]
+    .filter(([n]) => n > 0)
+    .map(([n, label]) => `${n} ${label}`);
+  const sentences = ["Overnight the Night Shift considered " + items.length + " upgrade(s)" + (parts.length > 0 ? ": " + parts.join(", ") : "") + "."];
+  const [top] = errorGroups(items);
+  if (top) {
+    const quote = headWords(top.error, 140).replaceAll('"', "'");
+    const who =
+      top.count > 1
+        ? `${top.count} packages (${top.packages.slice(0, 3).join(", ")}) failed with the same error, first ${top.packages[0]}`
+        : top.packages[0];
+    sentences.push(`${who}: "${quote}".`);
+  }
+  sentences.push("Details and next steps are in the sections below.");
+  return sentences.join(" ");
+}
+
+function narrativeFacts(items) {
+  const count = (test) => items.filter(test).length;
+  return {
+    counts: {
+      total: items.length,
+      readyToMerge: count((item) => item.status === "ready"),
+      needYou: count((item) => NEED_YOU.has(item.status)),
+      broken: count((item) => item.status === "error"),
+      skipped: count((item) => item.status === "skipped")
+    },
+    items: items.map((item) => ({ name: item.name, change: change(item), status: item.status, reason: item.reason, pr: item.prUrl })),
+    repeatedErrors: errorGroups(items).filter((group) => group.count > 1)
+  };
+}
+
 async function narrate(ctx, items) {
   if (!ctx.modelLive) return undefined;
   const reporter = agent({
     id: "reporter",
     name: "Reporter",
-    instructions:
-      "You write the short summary that opens a morning report about overnight dependency upgrades. " +
-      "In two to four sentences, say what happened overnight and what the maintainer should look at first and why. " +
-      "Use only the facts given, name packages exactly, and never ask questions.",
+    instructions: NARRATIVE_INSTRUCTIONS,
     model: ctx.model.id,
     tools: []
   });
-  const facts = items.map((item) => ({ name: item.name, change: change(item), status: item.status, reason: item.reason, pr: item.prUrl }));
   try {
-    const output = await runAgent(reporter, JSON.stringify(facts), { providers: [ctx.model], maxTurns: 2 });
-    return String(output.content ?? "");
+    const output = await runAgent(reporter, JSON.stringify(narrativeFacts(items)), { providers: [ctx.model], maxTurns: 2 });
+    const text = String(output.content ?? "").trim();
+    const problems = narrativeProblems(text);
+    if (problems.length === 0) return text;
+    ctx.log.write(AGENT, "narrative", "narrative.rejected", { problems, fallback: "deterministic summary" });
+    return fallbackNarrative(items);
   } catch (error) {
     ctx.log.write(AGENT, "narrative", "narrative.failed", { error: tail(error.message, 300) });
     return undefined;
