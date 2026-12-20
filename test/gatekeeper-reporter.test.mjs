@@ -305,12 +305,45 @@ test("narrative limits: sentences, words, headings, lists, code blocks and parag
   assert.equal(fallbackNarrative([]), "Overnight the Night Shift considered 0 upgrade(s). Details are in the sections below.");
 });
 
-test("a failing model leaves the report without a narrative", async () => {
+const IN_SHORT_FALLBACK = "## In short\n\nOvernight the Night Shift considered 3 upgrade(s): 3 need you. Details are in the sections below.\n";
+
+for (const [kind, error] of [
+  ["an error", new Error("provider down")],
+  ["a first-byte timeout", Object.assign(new Error("Model stream stalled: no first byte within 120 s"), { code: "MODEL_STREAM_STALLED" })]
+]) {
+  test(`a narrative call that fails with ${kind} still opens the report with the fallback summary`, async () => {
+    const { ctx, log } = setup({});
+    const model = scriptedModel({ id: "down", turns: [error] });
+    Object.assign(ctx, { model, modelLive: true });
+    const report = readFileSync((await publishReport(ctx)).path, "utf8");
+    assert.ok(report.includes(IN_SHORT_FALLBACK), report.slice(0, 400));
+    assert.equal(model.calls, 1, "a failed call is not retried; the fallback is used at once");
+    const entries = readRunLog(log.path);
+    assert.ok(entries.some((entry) => entry.event === "narrative.failed" && entry.attempt === 1));
+    const fallback = entries.find((entry) => entry.event === "narrative.fallback");
+    assert.equal(fallback.reason, `model call failed: ${error.message}`);
+    assert.equal(fallback.fallback, "deterministic summary");
+  });
+}
+
+test("a retry call that fails also falls back, and the reason names both problems", async () => {
   const { ctx, log } = setup({});
-  Object.assign(ctx, { model: scriptedModel({ id: "down", turns: [new Error("provider down")] }), modelLive: true });
-  const published = await publishReport(ctx);
-  assert.doesNotMatch(readFileSync(published.path, "utf8"), /## In short/);
-  assert.ok(readRunLog(log.path).some((entry) => entry.event === "narrative.failed"));
+  const model = scriptedModel({ id: "flaky", turns: ["One. Two. Three. Four. Five.", new Error("no first byte within 120 s")] });
+  Object.assign(ctx, { model, modelLive: true });
+  const report = readFileSync((await publishReport(ctx)).path, "utf8");
+  assert.ok(report.includes(IN_SHORT_FALLBACK));
+  assert.equal(model.calls, 2);
+  const fallback = readRunLog(log.path).find((entry) => entry.event === "narrative.fallback");
+  assert.equal(fallback.reason, "retry call failed: no first byte within 120 s; first reply broke the limits: 5 sentences (limit 4)");
+});
+
+test("the narrative uses its own provider (the longer first-byte limit) when there is one", async () => {
+  const { ctx } = setup({});
+  const narrativeModel = scriptedModel({ id: "gateway", turns: ["Three upgrades wait for their PRs."] });
+  Object.assign(ctx, { model: echoModel("gateway"), narrativeModel, modelLive: true });
+  const report = readFileSync((await publishReport(ctx)).path, "utf8");
+  assert.equal(narrativeModel.calls, 1);
+  assert.match(report, /## In short\n\nThree upgrades wait for their PRs\.\n/);
 });
 
 test("without Sonar settings the gate is reported as unknown, and PRs can be turned off", async () => {

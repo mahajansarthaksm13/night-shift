@@ -166,7 +166,14 @@ const PHASES = {
 export async function runNight(deps, { signal } = {}) {
   const { night, resumed } = openOrCreateNight(deps);
   const log = new RunLog({ runsDir: deps.config.runsDir, nightId: night.id, secrets: deps.config.secrets, now: deps.clock.now, echo: deps.echo });
-  const ctx = { ...deps, model: deps.model.provider, modelLive: deps.model.live, log, nightId: night.id };
+  const ctx = {
+    ...deps,
+    model: deps.model.provider,
+    narrativeModel: deps.model.narrativeProvider,
+    modelLive: deps.model.live,
+    log,
+    nightId: night.id
+  };
   if (!resumed) log.write(AGENT, "night", "night.created", { deadline: night.deadline });
   log.write(AGENT, "night", "process.started", { resumed, phase: night.phase });
 

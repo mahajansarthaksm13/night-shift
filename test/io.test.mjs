@@ -7,7 +7,7 @@ import { fixerTools, insideRepo, readChangelog } from "../src/agents/fixer-tools
 import { createExec, findNpmCli } from "../src/exec.mjs";
 import { branchName, headWords, tail } from "../src/git.mjs";
 import { createGithub, gitAuthEnv } from "../src/github.mjs";
-import { createModel } from "../src/model.mjs";
+import { createModel, NARRATIVE_FIRST_BYTE_TIMEOUT_MS } from "../src/model.mjs";
 import { ensureOmegaStoreKey } from "../src/omega-store-key.mjs";
 import { gateUrl, pullRequestGate, sonarConfigured } from "../src/sonarcloud.mjs";
 
@@ -111,5 +111,9 @@ test("the Omega store key is made once with the night's state and reused after a
 
 test("the model is the gateway when configured, else keyless echo", () => {
   assert.equal(createModel({}).live, false);
-  assert.equal(createModel({ OMEGA_MODEL_BASE_URL: "http://127.0.0.1:9/v1", OMEGA_MODEL: "m", OMEGA_MODEL_API_KEY: "k" }).live, true);
+  assert.equal(createModel({}).narrativeProvider, undefined);
+  const live = createModel({ OMEGA_MODEL_BASE_URL: "http://127.0.0.1:9/v1", OMEGA_MODEL: "m", OMEGA_MODEL_API_KEY: "k" });
+  assert.equal(live.live, true);
+  assert.equal(live.narrativeProvider.id, live.provider.id, "the Reporter's agent names the same provider id");
+  assert.equal(NARRATIVE_FIRST_BYTE_TIMEOUT_MS, 120_000);
 });

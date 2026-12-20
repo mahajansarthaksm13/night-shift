@@ -528,21 +528,30 @@ export function retryPrompt(facts, reply, problems) {
   ].join("\n\n");
 }
 
+/** Uses the deterministic summary in place of the model's, and logs why. */
+function fallBack(ctx, items, extras, reason) {
+  ctx.log.write(AGENT, "narrative", "narrative.fallback", { reason, fallback: "deterministic summary" });
+  return fallbackNarrative(items, extras);
+}
+
 /**
- * The model's opening paragraph. A reply that breaks the limits gets one retry that names its
- * violations; a second bad reply, or a retry that fails, is replaced by the deterministic summary.
+ * The model's opening paragraph, so "## In short" is always in a live-model report. A reply that
+ * breaks the limits gets one retry that names its violations. A call that fails (an error, or a
+ * timeout such as no first byte within 120 s) or a second bad reply is replaced by the deterministic
+ * summary, with the reason in the run log.
  */
 async function narrate(ctx, items, extras) {
   if (!ctx.modelLive) return undefined;
+  const provider = ctx.narrativeModel ?? ctx.model;
   const reporter = agent({
     id: "reporter",
     name: "Reporter",
     instructions: NARRATIVE_INSTRUCTIONS,
-    model: ctx.model.id,
+    model: provider.id,
     tools: []
   });
   const ask = async (input) => {
-    const output = await runAgent(reporter, input, { providers: [ctx.model], maxTurns: 2, run: { modelSettings: NARRATIVE_MODEL_SETTINGS } });
+    const output = await runAgent(reporter, input, { providers: [provider], maxTurns: 2, run: { modelSettings: NARRATIVE_MODEL_SETTINGS } });
     return String(output.content ?? "").trim();
   };
   const facts = JSON.stringify(narrativeFacts(items, extras));
@@ -550,22 +559,25 @@ async function narrate(ctx, items, extras) {
   try {
     first = await ask(facts);
   } catch (error) {
-    ctx.log.write(AGENT, "narrative", "narrative.failed", { error: tail(error.message, 300) });
-    return undefined;
+    const message = tail(error.message, 300);
+    ctx.log.write(AGENT, "narrative", "narrative.failed", { error: message, attempt: 1 });
+    return fallBack(ctx, items, extras, `model call failed: ${message}`);
   }
   const problems = narrativeProblems(first);
   if (problems.length === 0) return first;
   ctx.log.write(AGENT, "narrative", "narrative.retry", { problems });
-  let second = "";
+  let second;
   try {
     second = await ask(retryPrompt(facts, first, problems));
   } catch (error) {
-    ctx.log.write(AGENT, "narrative", "narrative.failed", { error: tail(error.message, 300), attempt: 2 });
+    const message = tail(error.message, 300);
+    ctx.log.write(AGENT, "narrative", "narrative.failed", { error: message, attempt: 2 });
+    return fallBack(ctx, items, extras, `retry call failed: ${message}; first reply broke the limits: ${problems.join("; ")}`);
   }
   const again = narrativeProblems(second);
   if (again.length === 0) return second;
-  ctx.log.write(AGENT, "narrative", "narrative.rejected", { problems: again, firstProblems: problems, fallback: "deterministic summary" });
-  return fallbackNarrative(items, extras);
+  ctx.log.write(AGENT, "narrative", "narrative.rejected", { problems: again, firstProblems: problems });
+  return fallBack(ctx, items, extras, `both replies broke the limits: ${again.join("; ")}`);
 }
 
 /** Writes MORNING_REPORT.md and a copy next to the night's run log. */
