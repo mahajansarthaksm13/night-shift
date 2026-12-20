@@ -6,10 +6,11 @@ import { readRunLog, runLogPath } from "../run-log.mjs";
 import { gateUrl } from "../sonarcloud.mjs";
 import { createTimeFormat, formatSeconds } from "../time-format.mjs";
 import { formatDuration, verifyLog } from "../verify-log.mjs";
-import { FIX_VERIFIED } from "./upgrader.mjs";
+import { SECURITY_LABEL } from "../security-review.mjs";
+import { FIX_VERIFIED, MAX_FIX_STEPS } from "./upgrader.mjs";
 
 const AGENT = "reporter";
-const NEED_YOU = new Set(["needs_human", "gate_failed", "gate_timeout", "gate_unknown", "local_only", "awaiting_gate", "pending", "upgrading", "tests_passed"]);
+const NEED_YOU = new Set(["security_review", "needs_human", "gate_failed", "gate_timeout", "gate_unknown", "local_only", "awaiting_gate", "pending", "upgrading", "tests_passed"]);
 const TIMELINE_EVENTS = new Set([
   "process.started",
   "process.stopping",
@@ -26,6 +27,9 @@ const TIMELINE_EVENTS = new Set([
   "rolled_back",
   "pr.opened_as_draft",
   "pr.ready_for_review",
+  "security.review_needed",
+  "pr.labelled",
+  "pr.held_for_security_review",
   "watch.check",
   "watch.base_moved",
   "report.publishing"
@@ -34,6 +38,7 @@ const TIMELINE_LIMIT = 150;
 
 const STATUS_LABEL = {
   ready: "ready to merge",
+  security_review: "needs security review",
   needs_human: "needs human",
   gate_failed: "quality gate failed",
   gate_timeout: "quality gate never reported",
@@ -68,11 +73,16 @@ function verifiedAttempt(item) {
   return [1, 2, 3].find((n) => item.detail?.[`fix_${n}`]?.verdict === FIX_VERIFIED);
 }
 
+/** Items whose fix touched security-sensitive code and was not merged-ready: each needs a person's review. */
+const needsSecurityReview = (item) => Boolean(item.detail?.securityReview) && item.status !== "ready";
+
 export function headline(items, verify) {
   const ready = items.filter((item) => item.status === "ready").length;
   const needYou = items.filter((item) => NEED_YOU.has(item.status)).length;
   const broken = items.filter((item) => item.status === "error").length;
-  return `${ready} PRs ready · ${needYou} need you · ${broken} broken · ${formatDuration(verify.durationMs)} unattended`;
+  const security = items.filter(needsSecurityReview).length;
+  const securityNote = security > 0 ? " (" + security + " security review)" : "";
+  return `${ready} PRs ready · ${needYou} need you${securityNote} · ${broken} broken · ${formatDuration(verify.durationMs)} unattended`;
 }
 
 function table(header, rows) {
@@ -129,10 +139,13 @@ function fixedBlock(config, item) {
   const engine = item.detail[`fix_${attempt}`].engine;
   const cost = runs.reduce((sum, fix) => sum + (fix.costUsd ?? 0), 0);
   const took = runs.reduce((sum, fix) => sum + (fix.durationMs ?? 0), 0);
-  const verified =
-    item.status === "ready" ? "tests + SonarQube gate verified" : `tests verified; SonarQube gate: ${STATUS_LABEL[item.status] ?? item.status}`;
+  const verifiedBy = {
+    ready: "tests + SonarQube gate verified",
+    security_review: `tests + SonarQube gate verified · **needs security review**: ${item.detail.securityReview?.summary ?? ""}`
+  };
+  const verified = verifiedBy[item.status] ?? `tests verified; SonarQube gate: ${STATUS_LABEL[item.status] ?? item.status}`;
   const facts = [
-    `fixed by ${fixerName(engine)} on attempt ${attempt} of ${runs.length}`,
+    `fixed by ${fixerName(engine)} on attempt ${attempt} of ${config.maxFixAttempts ?? MAX_FIX_STEPS}`,
     engine === "omega" ? undefined : `Tirion cost $${cost.toFixed(2)}`,
     `took ${formatSeconds(took)}`,
     verified,
@@ -171,6 +184,10 @@ function needsHumanSteps(config, item) {
 }
 
 const NEXT_STEPS = {
+  security_review: (config, item) => [
+    `Review the src/ diff under "Fixed overnight by Tirion" for ${item.name}: ${item.detail?.securityReview?.summary ?? "security-sensitive code"}.`,
+    `If it is safe, remove the "${SECURITY_LABEL}" label and mark PR #${item.prNumber} ready for review; if not, close it and fix by hand.`
+  ],
   needs_human: needsHumanSteps,
   gate_failed: (config, item) => [
     `Open the gate link, fix the failed conditions on \`${item.branch}\` and push; the gate re-runs.`,
@@ -204,6 +221,12 @@ function statusCell(config, item) {
   return parts.join(" · ");
 }
 
+function whyCell(item) {
+  const reason = item.reason ?? "";
+  if (item.status === "security_review" || !needsSecurityReview(item)) return reason;
+  return `${reason} Also: the fix touches security-sensitive code (${item.detail.securityReview.summary}), so it needs a security review before merging.`;
+}
+
 function needYouSection(config, items) {
   const waiting = items.filter((item) => NEED_YOU.has(item.status) || item.status === "error");
   return [
@@ -215,7 +238,7 @@ function needYouSection(config, items) {
         item.name,
         change(item),
         statusCell(config, item),
-        item.reason ?? "",
+        whyCell(item),
         nextSteps(config, item).map((step, index) => `${index + 1}. ${step}`).join("<br>")
       ])
     )
@@ -266,6 +289,8 @@ function keyMoment(entry, seen) {
       return `${fixerName(entry.engine)} fixed ${entry.step} (attempt ${entry.attempt}); our tests pass`;
     case "rolled_back":
       return `${entry.step} needs a human: ${headWords(entry.reason, 140)}`;
+    case "pr.held_for_security_review":
+      return `${entry.step} held as a draft for security review (#${entry.pr})`;
     case "tirion.cap_reached":
       return once("cap", "Tirion's night cost cap reached; no more fix attempts");
     case "phase.changed":
@@ -424,47 +449,90 @@ export function narrativeProblems(text) {
   return problems;
 }
 
-/** The one-paragraph summary used when the model's reply breaks the limits: counts and the top error, quoted. */
-export function fallbackNarrative(items) {
+/** What the night did, counted the same way for the model's facts and the fallback summary. */
+export function nightCounts(items) {
   const count = (test) => items.filter(test).length;
+  const fixed = (item) => verifiedAttempt(item) !== undefined;
+  const withPr = items.filter((item) => item.prNumber);
+  return {
+    total: items.length,
+    clean: count((item) => item.detail?.testsPassed && !fixed(item)),
+    fixedByTirion: count(fixed),
+    readyToMerge: count((item) => item.status === "ready"),
+    needYou: count((item) => NEED_YOU.has(item.status)),
+    securityReview: count(needsSecurityReview),
+    broken: count((item) => item.status === "error"),
+    skipped: count((item) => item.status === "skipped"),
+    prs: withPr.length,
+    gatesPassed: withPr.filter((item) => item.gate === "OK").length
+  };
+}
+
+function joinParts(parts) {
+  if (parts.length < 2) return parts.join("");
+  return `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;
+}
+
+/**
+ * The one-paragraph summary used when the model's replies break the limits: what was clean, fixed by
+ * Tirion and needs you, what Tirion cost, how many gates passed, how long it ran unattended, and the
+ * most common error, quoted. Sentences are dropped from the end until it fits the narrative limits.
+ */
+export function fallbackNarrative(items, { tirionSpentUsd, durationMs } = {}) {
+  const counts = nightCounts(items);
   const parts = [
-    [count((item) => item.status === "ready"), "ready to merge"],
-    [count((item) => NEED_YOU.has(item.status)), "need you"],
-    [count((item) => item.status === "error"), "broken"],
-    [count((item) => item.status === "skipped"), "skipped"]
+    [counts.clean, "upgraded cleanly"],
+    [counts.fixedByTirion, "fixed by Tirion"],
+    [counts.needYou, "need you"],
+    [counts.broken, "broken"],
+    [counts.skipped, "skipped"]
   ]
     .filter(([n]) => n > 0)
     .map(([n, label]) => `${n} ${label}`);
-  const sentences = ["Overnight the Night Shift considered " + items.length + " upgrade(s)" + (parts.length > 0 ? ": " + parts.join(", ") : "") + "."];
+  const ran = durationMs >= 60_000 ? `ran ${formatDuration(durationMs)} unattended over` : "considered";
+  const sentences = [`Overnight the Night Shift ${ran} ${items.length} upgrade(s)${parts.length > 0 ? ": " + joinParts(parts) : ""}.`];
+  const spend = [];
+  if (typeof tirionSpentUsd === "number" && (tirionSpentUsd > 0 || counts.fixedByTirion > 0)) spend.push(`Tirion's fixes cost $${tirionSpentUsd.toFixed(2)}`);
+  if (counts.prs > 0) spend.push(`SonarQube gates passed on ${counts.gatesPassed} of ${counts.prs} PRs`);
+  if (spend.length > 0) sentences.push(`${joinParts(spend)}.`);
   const [top] = errorGroups(items);
   if (top) {
     const quote = headWords(top.error, 140).replaceAll('"', "'");
-    const who =
-      top.count > 1
-        ? `${top.count} packages (${top.packages.slice(0, 3).join(", ")}) failed with the same error, first ${top.packages[0]}`
-        : top.packages[0];
-    sentences.push(`${who}: "${quote}".`);
+    const who = top.count > 1 ? `${top.count} packages (first ${top.packages[0]}) failed with` : `${top.packages[0]} failed with`;
+    sentences.push(`${who} "${quote}".`);
   }
-  sentences.push("Details and next steps are in the sections below.");
+  sentences.push("Details are in the sections below.");
+  while (sentences.length > 1 && narrativeProblems(sentences.join(" ")).length > 0) sentences.pop();
   return sentences.join(" ");
 }
 
-function narrativeFacts(items) {
-  const count = (test) => items.filter(test).length;
+function narrativeFacts(items, extras) {
   return {
-    counts: {
-      total: items.length,
-      readyToMerge: count((item) => item.status === "ready"),
-      needYou: count((item) => NEED_YOU.has(item.status)),
-      broken: count((item) => item.status === "error"),
-      skipped: count((item) => item.status === "skipped")
-    },
+    counts: nightCounts(items),
+    tirionCostUsd: extras.tirionSpentUsd ?? null,
+    unattended: extras.durationMs >= 60_000 ? formatDuration(extras.durationMs) : null,
     items: items.map((item) => ({ name: item.name, change: change(item), status: item.status, reason: item.reason, pr: item.prUrl })),
     repeatedErrors: errorGroups(items).filter((group) => group.count > 1)
   };
 }
 
-async function narrate(ctx, items) {
+/** Sent on every narrative request: a short answer, and no long thinking before it. */
+export const NARRATIVE_MODEL_SETTINGS = { maxOutputTokens: 200, reasoningEffort: "low" };
+
+export function retryPrompt(facts, reply, problems) {
+  return [
+    facts,
+    `Your previous reply broke these limits: ${problems.join("; ")}.`,
+    `Previous reply: """${headWords(reply, 1200)}"""`,
+    `Rewrite it as one plain paragraph of at most ${NARRATIVE_LIMITS.sentences} sentences and ${NARRATIVE_LIMITS.words} words, using only the facts above.`
+  ].join("\n\n");
+}
+
+/**
+ * The model's opening paragraph. A reply that breaks the limits gets one retry that names its
+ * violations; a second bad reply, or a retry that fails, is replaced by the deterministic summary.
+ */
+async function narrate(ctx, items, extras) {
   if (!ctx.modelLive) return undefined;
   const reporter = agent({
     id: "reporter",
@@ -473,17 +541,31 @@ async function narrate(ctx, items) {
     model: ctx.model.id,
     tools: []
   });
+  const ask = async (input) => {
+    const output = await runAgent(reporter, input, { providers: [ctx.model], maxTurns: 2, run: { modelSettings: NARRATIVE_MODEL_SETTINGS } });
+    return String(output.content ?? "").trim();
+  };
+  const facts = JSON.stringify(narrativeFacts(items, extras));
+  let first;
   try {
-    const output = await runAgent(reporter, JSON.stringify(narrativeFacts(items)), { providers: [ctx.model], maxTurns: 2 });
-    const text = String(output.content ?? "").trim();
-    const problems = narrativeProblems(text);
-    if (problems.length === 0) return text;
-    ctx.log.write(AGENT, "narrative", "narrative.rejected", { problems, fallback: "deterministic summary" });
-    return fallbackNarrative(items);
+    first = await ask(facts);
   } catch (error) {
     ctx.log.write(AGENT, "narrative", "narrative.failed", { error: tail(error.message, 300) });
     return undefined;
   }
+  const problems = narrativeProblems(first);
+  if (problems.length === 0) return first;
+  ctx.log.write(AGENT, "narrative", "narrative.retry", { problems });
+  let second = "";
+  try {
+    second = await ask(retryPrompt(facts, first, problems));
+  } catch (error) {
+    ctx.log.write(AGENT, "narrative", "narrative.failed", { error: tail(error.message, 300), attempt: 2 });
+  }
+  const again = narrativeProblems(second);
+  if (again.length === 0) return second;
+  ctx.log.write(AGENT, "narrative", "narrative.rejected", { problems: again, firstProblems: problems, fallback: "deterministic summary" });
+  return fallbackNarrative(items, extras);
 }
 
 /** Writes MORNING_REPORT.md and a copy next to the night's run log. */
@@ -491,8 +573,9 @@ export async function publishReport(ctx) {
   const night = ctx.store.night(ctx.nightId);
   const items = ctx.store.items(ctx.nightId);
   ctx.log.write(AGENT, "report", "report.publishing", { items: items.length });
-  const narrative = await narrate(ctx, items);
   const logFile = runLogPath(ctx.config.runsDir, ctx.nightId);
+  const { durationMs } = verifyLog(readRunLog(logFile));
+  const narrative = await narrate(ctx, items, { tirionSpentUsd: night.tirionSpentUsd, durationMs });
   const markdown = buildReport({
     night,
     items,

@@ -32,6 +32,10 @@ export function createGithub({ token, repo, apiUrl = "https://api.github.com", f
     createDraftPullRequest({ branch, base, title, body }) {
       return request("POST", `/repos/${repo}/pulls`, { head: branch, base, title, body, draft: true });
     },
+    /** Adds labels to a PR (PRs are issues to this endpoint); GitHub creates a label that does not exist yet. */
+    addLabels(number, labels) {
+      return request("POST", `/repos/${repo}/issues/${number}/labels`, { labels });
+    },
     getPullRequest(number) {
       return request("GET", `/repos/${repo}/pulls/${number}`);
     },

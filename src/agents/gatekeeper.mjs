@@ -3,6 +3,7 @@ import { runDurableWorkflow } from "../durable-workflow.mjs";
 import { fetchPrune, git, tail } from "../git.mjs";
 import { gitAuthEnv } from "../github.mjs";
 import { redact } from "../run-log.mjs";
+import { SECURITY_LABEL } from "../security-review.mjs";
 import { gateUrl, pullRequestGate, sonarConfigured } from "../sonarcloud.mjs";
 
 const AGENT = "gatekeeper";
@@ -38,8 +39,23 @@ function prBody(item) {
     "",
     item.attempts > 0 ? `The tests passed after ${item.attempts} code-fix attempt(s).` : "The tests passed without code changes.",
     "",
-    "This PR stays a draft until the SonarQube Cloud quality gate for it is green."
+    item.detail.securityReview
+      ? `The fix touches security-sensitive code (${item.detail.securityReview.summary}), so this PR stays a draft labelled "${SECURITY_LABEL}" until a person reviews it, even when the tests and the quality gate pass.`
+      : "This PR stays a draft until the SonarQube Cloud quality gate for it is green."
   ].join("\n");
+}
+
+/** Labels a PR whose fix needs a security review. A failed label is logged; the PR stays a draft either way. */
+async function labelForSecurityReview(ctx, item, number) {
+  try {
+    await ctx.github.addLabels(number, [SECURITY_LABEL]);
+    ctx.log.write(AGENT, subjectOf(item), "pr.labelled", { pr: number, label: SECURITY_LABEL });
+    return undefined;
+  } catch (error) {
+    const message = tail(redact(String(error.message), ctx.config.secrets ?? []), 300);
+    ctx.log.write(AGENT, subjectOf(item), "pr.label_failed", { pr: number, label: SECURITY_LABEL, error: message });
+    return message;
+  }
 }
 
 async function pushBranch(ctx, { name, target }) {
@@ -66,12 +82,13 @@ async function openDraftPullRequest(ctx, { name, target }) {
       title: `chore(deps): bump ${name} from ${item.current} to ${target}`,
       body: prBody(item)
     }));
+  const labelError = item.detail.securityReview ? await labelForSecurityReview(ctx, item, pr.number) : undefined;
   ctx.store.updateItem(ctx.nightId, name, target, {
     status: "awaiting_gate",
     prNumber: pr.number,
     prUrl: pr.html_url,
     gate: "PENDING",
-    detail: { prNodeId: pr.node_id, prOpenedAt: ctx.clock.now().toISOString(), reusedPr: Boolean(existing) }
+    detail: { prNodeId: pr.node_id, prOpenedAt: ctx.clock.now().toISOString(), reusedPr: Boolean(existing), ...(labelError ? { labelError } : {}) }
   });
   ctx.log.write(AGENT, subjectOf(item), "pr.opened_as_draft", { pr: pr.number, url: pr.html_url, reused: Boolean(existing) });
   return { number: pr.number };
@@ -138,6 +155,18 @@ export async function openGate(ctx, item) {
   return ctx.store.item(ctx.nightId, item.name, item.target);
 }
 
+/** Tests and gate passed, but the fix touches security-sensitive code: the PR stays a draft for a person. */
+function holdForSecurityReview(ctx, item) {
+  const review = item.detail.securityReview;
+  const label = item.detail.labelError ? `; adding the "${SECURITY_LABEL}" label failed: ${item.detail.labelError}` : ` labelled "${SECURITY_LABEL}"`;
+  ctx.store.updateItem(ctx.nightId, item.name, item.target, {
+    status: "security_review",
+    gate: "OK",
+    reason: `tests and the SonarQube gate passed, but the fix touches security-sensitive code: ${review.summary}. The PR stays a draft${label}`
+  });
+  ctx.log.write(AGENT, subjectOf(item), "pr.held_for_security_review", { pr: item.prNumber, findings: review.summary });
+}
+
 async function markReady(ctx, item) {
   const pr = await ctx.github.getPullRequest(item.prNumber);
   if (pr.draft) await ctx.github.markReadyForReview(pr.node_id);
@@ -176,7 +205,8 @@ async function pollOne(ctx, item) {
   }
   ctx.store.updateItem(ctx.nightId, item.name, item.target, { gate: gate.status, detail: { gateUrl: link, gateConditions: gate.conditions } });
   ctx.log.write(AGENT, subject, "gate.polled", { pr: item.prNumber, gate: gate.status, url: link });
-  if (gate.status === "OK") await markReady(ctx, item);
+  if (gate.status === "OK" && item.detail.securityReview) holdForSecurityReview(ctx, item);
+  else if (gate.status === "OK") await markReady(ctx, item);
   else if (gate.status === "ERROR") {
     const failed = gate.conditions.map((c) => `${c.metricKey} ${c.actualValue} (limit ${c.errorThreshold})`).join(", ");
     const details = failed ? ": " + failed : "";

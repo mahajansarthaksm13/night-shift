@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
@@ -14,7 +14,8 @@ import {
   tirionProfile,
   workdirProblem
 } from "../src/agents/tirion-fixer.mjs";
-import { FIX_VERIFIED, runUpgrade } from "../src/agents/upgrader.mjs";
+import { FIXER_RULES } from "../src/agents/tirion-fixer.mjs";
+import { currentSpecifier, FIX_VERIFIED, runUpgrade, specifierFlags } from "../src/agents/upgrader.mjs";
 import { readRunLog, RunLog } from "../src/run-log.mjs";
 import { StateStore } from "../src/store.mjs";
 import { createFakeExec, fakeClock, readEffects, testConfig } from "./helpers/fake-env.mjs";
@@ -28,7 +29,7 @@ after(() => {
 
 const GAMMA = { name: "gamma", target: "3.0.0", current: "2.0.0", risk: "major", riskRank: 3 };
 
-function setup({ behavior, tirion, config: overrides = {} }) {
+function setup({ behavior, tirion, config: overrides = {}, gitOverride }) {
   const dir = mkdtempSync(join(tmpdir(), "night-shift-upgrade-"));
   roots.push(dir);
   const config = testConfig(dir, { fixerEngine: "tirion", ...overrides });
@@ -37,7 +38,7 @@ function setup({ behavior, tirion, config: overrides = {} }) {
   store.createNight({ id: "n1", startedAt: "2026-12-19T22:00:00.000Z", deadline: "2026-12-20T06:00:00.000Z" });
   store.enqueue("n1", [GAMMA]);
   const calls = [];
-  const exec = createFakeExec(dir, { behavior });
+  const exec = createFakeExec(dir, { behavior, gitOverride });
   // A stand-in for Omega's LocalSandbox: the supervisor hands it the command it would spawn.
   const tirionSandbox = (sandboxConfig) => ({
     mode: "local",
@@ -175,6 +176,89 @@ test("the Omega sandbox keeps the parent's secrets from Tirion and runs only the
   const profile = tirionProfile(config, join(dir, "last.txt"), 0.8);
   assert.equal(profile.env.TIRION_SESSION_COST_CAP_USD, "0.80");
   assert.equal(profile.cwd, ".");
+});
+
+const fixingTirion = (behavior) => () => {
+  behavior.gamma = "pass";
+  const result = { exit_code: 0, exit_classification: "success", outcome: { status: "completed" }, usage: { turn: { estimated_usd_micros: 100_000 } } };
+  return { code: 0, stdout: JSON.stringify(result), stderr: "" };
+};
+const installArgs = (dir) => readEffects(dir).find((effect) => effect.command === "npm" && effect.args[0] === "install").args;
+
+test("an upgrade keeps the dependency's specifier style: exact pins stay exact", async () => {
+  for (const [spec, flags] of [["2.0.0", ["--save-exact"]], ["^2.0.0", ["--save-prefix=^"]], ["~2.0.0", ["--save-prefix=~"]]]) {
+    const behavior = { gamma: "pass" };
+    const { dir, ctx, store } = setup({ behavior, tirion: fixingTirion(behavior) });
+    writeFileSync(join(ctx.config.targetDir, "package.json"), JSON.stringify({ name: "t", devDependencies: { gamma: spec } }));
+    const item = await runUpgrade(ctx, store.item("n1", "gamma", "3.0.0"));
+    assert.deepEqual(installArgs(dir), ["install", "gamma@3.0.0", ...flags], spec);
+    assert.deepEqual([item.detail.install.specifier, item.detail.install.flags], [spec, flags]);
+  }
+  assert.deepEqual(specifierFlags("=v1.2.3"), ["--save-exact"]);
+  assert.deepEqual(specifierFlags("1.2.3-beta.1"), ["--save-exact"]);
+  assert.deepEqual(specifierFlags("latest"), []);
+  assert.deepEqual(specifierFlags(">=1 <2"), []);
+  assert.deepEqual(specifierFlags(undefined), []);
+  assert.equal(currentSpecifier(join(tmpdir(), "no-such-dir-ns"), "x"), undefined);
+});
+
+test("Tirion is told to update a nearby comment its change makes untrue", () => {
+  assert.match(FIXER_RULES, /makes a nearby code comment untrue/);
+  const args = tirionArgs({ targetDir: "/t", tirion: { shellSandbox: "required", timeoutSeconds: 600 } }, "/tmp/last.txt");
+  assert.match(args[args.indexOf("--extra-instructions") + 1], /update that comment in the same edit/);
+});
+
+const RENDER_JS = [
+  'import { marked } from "marked";',
+  "",
+  "/**",
+  " * Renders user-written Markdown to HTML.",
+  " * Restoring the protection is a security decision the night shift must leave to a human.",
+  " */",
+  "export function renderUserMarkdown(markdown) {",
+  "  return marked.parse(markdown);",
+  "}"
+].join("\n");
+const RENDER_DIFF = [
+  "diff --git a/src/render.js b/src/render.js",
+  "--- a/src/render.js",
+  "+++ b/src/render.js",
+  "@@ -7,3 +7,3 @@",
+  " export function renderUserMarkdown(markdown) {",
+  "-  return marked.parse(markdown, { headerIds: false });",
+  "+  return marked.parse(markdown);",
+  " }"
+].join("\n");
+
+test("a fix next to a 'human must decide' comment is marked for security review at settle", async () => {
+  const behavior = { gamma: "fail" };
+  const { ctx, store, log } = setup({
+    behavior,
+    tirion: fixingTirion(behavior),
+    gitOverride: (args) => (args[0] === "diff" ? { code: 0, stdout: RENDER_DIFF, stderr: "" } : undefined)
+  });
+  mkdirSync(join(ctx.config.targetDir, "src"), { recursive: true });
+  writeFileSync(join(ctx.config.targetDir, "src", "render.js"), RENDER_JS);
+  const item = await runUpgrade(ctx, store.item("n1", "gamma", "3.0.0"));
+  assert.equal(item.status, "tests_passed");
+  assert.equal(item.detail.srcDiff, RENDER_DIFF);
+  assert.equal(item.detail.securityReview.summary, "comment says a human must decide (src/render.js:3)");
+  assert.ok(readRunLog(log.path).some((entry) => entry.event === "security.review_needed"));
+});
+
+test("an ordinary fix needs no security review", async () => {
+  const behavior = { gamma: "fail" };
+  const diff = RENDER_DIFF.replaceAll("render.js", "cli.js");
+  const { ctx, store } = setup({
+    behavior,
+    tirion: fixingTirion(behavior),
+    gitOverride: (args) => (args[0] === "diff" ? { code: 0, stdout: diff, stderr: "" } : undefined)
+  });
+  mkdirSync(join(ctx.config.targetDir, "src"), { recursive: true });
+  writeFileSync(join(ctx.config.targetDir, "src", "cli.js"), RENDER_JS.replace(/ \* Restoring.*\n/, ""));
+  const item = await runUpgrade(ctx, store.item("n1", "gamma", "3.0.0"));
+  assert.equal(item.status, "tests_passed");
+  assert.equal(item.detail.securityReview, undefined);
 });
 
 test("work-directory rules", () => {

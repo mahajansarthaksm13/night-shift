@@ -1,5 +1,8 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { agent, defineWorkflow, inputStep, outputStep, runAgent, tool, toolStep } from "@future-agi/omega-core";
 import { runDurableWorkflow } from "../durable-workflow.mjs";
+import { findingsSummary, reviewDiff } from "../security-review.mjs";
 import { branchName, git, gitOk, headWords, isClean, npm, returnToBase, tail } from "../git.mjs";
 import { fixerTools, readChangelog } from "./fixer-tools.mjs";
 import { runTirionFix } from "./tirion-fixer.mjs";
@@ -19,7 +22,8 @@ const FIXER_INSTRUCTIONS = [
   "You are the Upgrader's fixer on an unattended night shift. A dependency was upgraded and the test suite fails.",
   "Read the failing output, the changelog and the relevant source files, then change the repository's own code so the",
   "tests pass with the new version. Make the smallest change that works. Do not edit lockfiles, do not downgrade the",
-  "package, and do not delete or skip tests. Never ask a question: if the fix is unclear, change nothing and explain why.",
+  "package, and do not delete or skip tests. If your change makes a nearby code comment untrue, update that comment in",
+  "the same edit. Never ask a question: if the fix is unclear, change nothing and explain why.",
   "Finish with a short summary of what you changed."
 ].join(" ");
 
@@ -66,10 +70,44 @@ async function prepareBranch(ctx, { name, target }) {
   return { branch };
 }
 
+const DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "optionalDependencies"];
+
+/** The specifier package.json gives `name` today ("4.3.0", "^4.3.0", ...), or undefined. */
+export function currentSpecifier(targetDir, name) {
+  const file = join(targetDir, "package.json");
+  if (!existsSync(file)) return undefined;
+  try {
+    const manifest = JSON.parse(readFileSync(file, "utf8"));
+    return DEPENDENCY_FIELDS.map((field) => manifest[field]?.[name]).find((spec) => typeof spec === "string");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * npm flags that keep the dependency's existing specifier style: an exact pin stays exact, a `~`
+ * range stays `~`, a `^` range stays `^`. Anything else (tags, URLs) gets npm's default.
+ */
+export function specifierFlags(spec) {
+  const value = String(spec ?? "").trim();
+  if (/^=?v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(value)) return ["--save-exact"];
+  if (value.startsWith("~")) return ["--save-prefix=~"];
+  if (value.startsWith("^")) return ["--save-prefix=^"];
+  return [];
+}
+
 async function installPackage(ctx, { name, target }) {
   const item = itemOf(ctx, name, target);
-  const result = await npm(ctx, ["install", `${name}@${target}`], { timeoutMs: ctx.config.testTimeoutMs });
-  const install = { ok: result.code === 0, code: result.code, output: tail(`${result.stdout}\n${result.stderr}`, 3000) };
+  const specifier = currentSpecifier(ctx.config.targetDir, name);
+  const flags = specifierFlags(specifier);
+  const result = await npm(ctx, ["install", `${name}@${target}`, ...flags], { timeoutMs: ctx.config.testTimeoutMs });
+  const install = {
+    ok: result.code === 0,
+    code: result.code,
+    specifier: specifier ?? null,
+    flags,
+    output: tail(`${result.stdout}\n${result.stderr}`, 3000)
+  };
   record(ctx, item, { detail: { install } });
   return { ok: install.ok, code: install.code };
 }
@@ -172,9 +210,28 @@ const DIFF_LINES = 150;
 async function sourceDiff(ctx) {
   const diff = await git(ctx, ["diff", "--no-color", "--unified=2", `${ctx.config.baseBranch}...HEAD`, "--", "src"]);
   if (diff.code !== 0 || !diff.stdout.trim()) return undefined;
-  const lines = diff.stdout.trimEnd().split("\n");
+  return diff.stdout.trimEnd();
+}
+
+function shortDiff(diff) {
+  const lines = diff.split("\n");
   if (lines.length <= DIFF_LINES) return lines.join("\n");
   return [...lines.slice(0, DIFF_LINES), `… ${lines.length - DIFF_LINES} more diff lines on the branch`].join("\n");
+}
+
+/** Reads a changed file as the committed fix left it; the settle step runs on the upgrade branch. */
+function readTargetFile(ctx, path) {
+  const file = join(ctx.config.targetDir, path);
+  return existsSync(file) ? readFileSync(file, "utf8") : undefined;
+}
+
+/** The security review a fixer's whole src/ diff needs, or undefined when it touches nothing sensitive. */
+function securityReviewOf(ctx, item, diff) {
+  const findings = reviewDiff(diff, (path) => readTargetFile(ctx, path));
+  if (findings.length === 0) return undefined;
+  const summary = findingsSummary(findings);
+  ctx.log.write(AGENT, `${item.name}@${item.target}`, "security.review_needed", { findings: summary });
+  return { findings, summary };
 }
 
 async function settleUpgrade(ctx, { name, target }) {
@@ -186,9 +243,15 @@ async function settleUpgrade(ctx, { name, target }) {
     }
     const commit = await gitOk(ctx, ["rev-parse", "HEAD"]);
     const fixed = [1, 2, 3].some((n) => item.detail[`fix_${n}`]?.verdict === FIX_VERIFIED);
-    const srcDiff = fixed ? await sourceDiff(ctx) : undefined;
+    const fullDiff = fixed ? await sourceDiff(ctx) : undefined;
+    const detail = { commit };
+    if (fullDiff) {
+      detail.srcDiff = shortDiff(fullDiff);
+      const review = securityReviewOf(ctx, item, fullDiff);
+      if (review) detail.securityReview = review;
+    }
     await gitOk(ctx, ["checkout", ctx.config.baseBranch]);
-    record(ctx, item, { status: "tests_passed", detail: srcDiff ? { commit, srcDiff } : { commit } });
+    record(ctx, item, { status: "tests_passed", detail });
     return { status: "tests_passed" };
   }
   await returnToBase(ctx);

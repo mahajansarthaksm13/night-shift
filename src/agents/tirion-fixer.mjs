@@ -13,6 +13,8 @@ export const FIXER_RULES = [
   "You are the code fixer of an unattended night shift. A dependency was upgraded and the test suite now fails.",
   "Change the repository's own source code so the tests pass with the new version, with the smallest change that works.",
   "Do not edit or delete tests, do not edit lockfiles, do not downgrade or pin the package, and do not add dependencies.",
+  "If your change makes a nearby code comment untrue (one describing the old API, the old behaviour or the break you fixed),",
+  "update that comment in the same edit so it describes the new code.",
   "Do not use the network. If the fix needs a new dependency, a product or security decision, or changes the tests'",
   "expectations, change nothing and say why in one paragraph. Never ask a question: nobody will answer.",
   "Start your final message with one sentence saying what you changed or why you changed nothing."
