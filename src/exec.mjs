@@ -14,6 +14,25 @@ export function findNpmCli(env = process.env, execPath = process.execPath) {
   return candidates.find((candidate) => candidate?.endsWith("npm-cli.js") && existsSync(candidate));
 }
 
+/** Variable names that hold credentials: tokens, secrets, passwords, API keys and other `*_KEY`s. */
+const SECRET_NAME = /token|secret|passw(?:or)?d|api[_-]?key|(?:^|[_-])key$|credential/i;
+/** Shorter values cannot be real credentials, and matching them would strip ordinary variables. */
+const MIN_SECRET_LENGTH = 8;
+
+/**
+ * The environment a child process gets: `env` without any variable whose name looks like a
+ * credential, and without any variable whose value contains one of `secrets` (a token copied into
+ * an innocently named variable). An upgraded package's install scripts and tests run with this.
+ */
+export function childEnv(env, secrets = []) {
+  const values = secrets.filter((secret) => typeof secret === "string" && secret.length >= MIN_SECRET_LENGTH);
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      ([key, value]) => value !== undefined && !SECRET_NAME.test(key) && !values.some((secret) => String(value).includes(secret))
+    )
+  );
+}
+
 function keepTail(text) {
   return text.length > OUTPUT_LIMIT ? text.slice(-OUTPUT_LIMIT) : text;
 }
@@ -21,10 +40,12 @@ function keepTail(text) {
 /**
  * Runs commands without a shell, so arguments are never re-parsed. `run` never throws for a
  * failing command: it resolves `{ code, stdout, stderr, timedOut }`, with code 127 when the program
- * could not start. `env` adds variables for one call (secrets go here, never into arguments), and
+ * could not start. Every child gets `childEnv(env, secrets)`: no credential reaches npm, git or the
+ * code they run. A call's own `env` is added after that filter and is the only way a credential
+ * reaches a child: the GitHub token goes to `git fetch`/`git push` that way, through `gitAuthEnv`.
  * `input` is written to the command's stdin.
  */
-export function createExec({ npmCli = findNpmCli(), env = process.env } = {}) {
+export function createExec({ npmCli = findNpmCli(), env = process.env, secrets = [] } = {}) {
   function resolveProgram(command, args) {
     if (command === "npm" && npmCli) return [process.execPath, [npmCli, ...args]];
     return [command, args];
@@ -38,7 +59,8 @@ export function createExec({ npmCli = findNpmCli(), env = process.env } = {}) {
       let timedOut = false;
       const child = spawn(program, programArgs, {
         cwd,
-        env: { ...env, ...extraEnv },
+        // Filtered on every call, so a variable set after start-up (OMEGA_STORE_KEY) is caught too.
+        env: { ...childEnv(env, secrets), ...extraEnv },
         windowsHide: true,
         stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"]
       });

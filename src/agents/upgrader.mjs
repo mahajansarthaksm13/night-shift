@@ -4,6 +4,7 @@ import { agent, defineWorkflow, inputStep, outputStep, runAgent, tool, toolStep 
 import { runDurableWorkflow } from "../durable-workflow.mjs";
 import { findingsSummary, reviewDiff } from "../security-review.mjs";
 import { branchName, git, gitOk, headWords, isClean, npm, returnToBase, tail } from "../git.mjs";
+import { dropGuardBackups, enforceFixRules, guardDir, snapshotProtected } from "./fix-guard.mjs";
 import { fixerTools, readChangelog } from "./fixer-tools.mjs";
 import { runTirionFix } from "./tirion-fixer.mjs";
 
@@ -52,6 +53,7 @@ function record(ctx, item, fields) {
 function skipReason(ctx, item, attempt, kind) {
   const { detail } = item;
   if (detail.install?.ok === false) return "install failed";
+  if (detail.rejected) return `fix ${detail.rejected.attempt} was rejected: the fixer edited tests or lockfiles`;
   if (detail.testsPassed) return "tests already pass";
   if (kind === "test" && attempt > 0 && !detail[`fix_${attempt}`]?.ran) return `fix ${attempt} did not run`;
   if (kind !== "fix") return undefined;
@@ -100,7 +102,8 @@ async function installPackage(ctx, { name, target }) {
   const item = itemOf(ctx, name, target);
   const specifier = currentSpecifier(ctx.config.targetDir, name);
   const flags = specifierFlags(specifier);
-  const result = await npm(ctx, ["install", `${name}@${target}`, ...flags], { timeoutMs: ctx.config.testTimeoutMs });
+  // --ignore-scripts: the new version's install scripts never run on this machine.
+  const result = await npm(ctx, ["install", `${name}@${target}`, ...flags, "--ignore-scripts"], { timeoutMs: ctx.config.testTimeoutMs });
   const install = {
     ok: result.code === 0,
     code: result.code,
@@ -177,10 +180,26 @@ async function attemptFix(ctx, { name, target, attempt }) {
     return { skipped };
   }
   const prompt = fixPrompt(ctx, item, attempt);
-  const fix =
+  // Taken once per attempt and kept with the item, so a step re-run after a kill compares with the same state.
+  const guardKey = `guard_${attempt}`;
+  let snapshot = item.detail[guardKey];
+  if (!snapshot) {
+    snapshot = await snapshotProtected(ctx, guardDir(ctx, item, attempt));
+    record(ctx, item, { detail: { [guardKey]: snapshot } });
+  }
+  let fix =
     ctx.config.fixerEngine === "tirion" ? await runTirionFix(ctx, item, attempt, prompt) : await runOmegaFix(ctx, item, attempt, prompt);
-  const fields = { detail: { [`fix_${attempt}`]: fix } };
-  if (fix.ran) fields.attempts = attempt;
+  const fields = { detail: {} };
+  if (fix.ran) {
+    fields.attempts = attempt;
+    const files = await enforceFixRules(ctx, snapshot);
+    if (files.length > 0) {
+      fix = { ...fix, rejected: true, rejectedFiles: files };
+      fields.detail.rejected = { attempt, files };
+      ctx.log.write(AGENT, `${name}@${target}`, "fix.rejected", { attempt, engine: fix.engine ?? ctx.config.fixerEngine, files, restored: true });
+    }
+  }
+  fields.detail[`fix_${attempt}`] = fix;
   record(ctx, item, fields);
   ctx.log.write(AGENT, `${name}@${target}`, fix.ran ? "fix.attempted" : "fix.skipped", {
     attempt,
@@ -193,6 +212,7 @@ async function attemptFix(ctx, { name, target, attempt }) {
 
 function failureReason(item) {
   if (item.detail.install?.ok === false) return `npm install ${item.name}@${item.target} failed`;
+  if (item.detail.rejected) return `fixer edited tests or lockfiles: ${item.detail.rejected.files.join(", ")}`;
   const fixes = item.attempts ?? 0;
   const skips = [1, 2, 3].map((n) => item.detail[`fix_${n}`]?.skipped).filter(Boolean);
   const why = fixes === 0 && skips.length > 0 ? ` (no fix attempted: ${skips[0]})` : "";
@@ -236,6 +256,7 @@ function securityReviewOf(ctx, item, diff) {
 
 async function settleUpgrade(ctx, { name, target }) {
   const item = itemOf(ctx, name, target);
+  dropGuardBackups(ctx, item);
   if (item.detail.testsPassed) {
     await gitOk(ctx, ["add", "-A"]);
     if (!(await isClean(ctx))) {

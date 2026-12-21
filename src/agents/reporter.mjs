@@ -24,6 +24,7 @@ const TIMELINE_EVENTS = new Set([
   "tirion.cap_reached",
   "fix.attempted",
   "fix.verified",
+  "fix.rejected",
   "rolled_back",
   "pr.opened_as_draft",
   "pr.ready_for_review",
@@ -289,6 +290,8 @@ function keyMoment(entry, seen) {
       return `${fixerName(entry.engine)} fixed ${entry.step} (attempt ${entry.attempt}); our tests pass`;
     case "rolled_back":
       return `${entry.step} needs a human: ${headWords(entry.reason, 140)}`;
+    case "fix.rejected":
+      return `${entry.step}: fix ${entry.attempt} rejected and undone, it edited ${(entry.files ?? []).join(", ")}`;
     case "pr.held_for_security_review":
       return `${entry.step} held as a draft for security review (#${entry.pr})`;
     case "tirion.cap_reached":

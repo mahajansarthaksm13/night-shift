@@ -19,7 +19,8 @@ export function createFakeExec(dir, { outdated = {}, behavior = {}, tirion, dirt
 
   function gitResult(args) {
     const state = readState();
-    if (args[0] === "checkout") {
+    // `checkout HEAD -- <file>` restores a file; only a branch checkout moves the branch.
+    if (args[0] === "checkout" && !args.includes("--")) {
       state.branch = args[1] === "-B" ? args[2] : args[1];
       writeState(state);
     }
@@ -45,7 +46,8 @@ export function createFakeExec(dir, { outdated = {}, behavior = {}, tirion, dirt
     effectsFile,
     async run(command, args, options = {}) {
       const branch = readState().branch;
-      appendFileSync(effectsFile, `${JSON.stringify({ command, args, branch, input: options.input ? "yes" : undefined })}\n`);
+      const envKeys = options.env ? Object.keys(options.env).sort((a, b) => a.localeCompare(b)) : undefined;
+      appendFileSync(effectsFile, `${JSON.stringify({ command, args, branch, input: options.input ? "yes" : undefined, envKeys })}\n`);
       if (command === "git") return gitOverride?.(args) ?? { code: 0, stdout: gitResult(args), stderr: "" };
       if (command === "npm") return npmResult(args, branch);
       if (tirion) return tirion(args, options);

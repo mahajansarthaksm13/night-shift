@@ -27,7 +27,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 
 try {
   const result = await runNight(
-    { config, store, exec: createExec(), model: createModel(), clock: systemClock, fetch: globalThis.fetch, github, echo: true },
+    { config, store, exec: createExec({ secrets: config.secrets }), model: createModel(), clock: systemClock, fetch: globalThis.fetch, github, echo: true },
     { signal: controller.signal }
   );
   if (result.phase === "done") console.log(`\n${result.reportStep?.result?.headline ?? ""}\nReport: ${config.reportPath}`);

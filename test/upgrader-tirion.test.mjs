@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
 import { echoModel, FileSubagentSessionStore } from "@future-agi/omega-core";
 import {
@@ -191,7 +191,7 @@ test("an upgrade keeps the dependency's specifier style: exact pins stay exact",
     const { dir, ctx, store } = setup({ behavior, tirion: fixingTirion(behavior) });
     writeFileSync(join(ctx.config.targetDir, "package.json"), JSON.stringify({ name: "t", devDependencies: { gamma: spec } }));
     const item = await runUpgrade(ctx, store.item("n1", "gamma", "3.0.0"));
-    assert.deepEqual(installArgs(dir), ["install", "gamma@3.0.0", ...flags], spec);
+    assert.deepEqual(installArgs(dir), ["install", "gamma@3.0.0", ...flags, "--ignore-scripts"], spec);
     assert.deepEqual([item.detail.install.specifier, item.detail.install.flags], [spec, flags]);
   }
   assert.deepEqual(specifierFlags("=v1.2.3"), ["--save-exact"]);
@@ -235,7 +235,7 @@ test("a fix next to a 'human must decide' comment is marked for security review 
   const { ctx, store, log } = setup({
     behavior,
     tirion: fixingTirion(behavior),
-    gitOverride: (args) => (args[0] === "diff" ? { code: 0, stdout: RENDER_DIFF, stderr: "" } : undefined)
+    gitOverride: (args) => (args[0] === "diff" && !args.includes("--name-only") ? { code: 0, stdout: RENDER_DIFF, stderr: "" } : undefined)
   });
   mkdirSync(join(ctx.config.targetDir, "src"), { recursive: true });
   writeFileSync(join(ctx.config.targetDir, "src", "render.js"), RENDER_JS);
@@ -252,13 +252,75 @@ test("an ordinary fix needs no security review", async () => {
   const { ctx, store } = setup({
     behavior,
     tirion: fixingTirion(behavior),
-    gitOverride: (args) => (args[0] === "diff" ? { code: 0, stdout: diff, stderr: "" } : undefined)
+    gitOverride: (args) => (args[0] === "diff" && !args.includes("--name-only") ? { code: 0, stdout: diff, stderr: "" } : undefined)
   });
   mkdirSync(join(ctx.config.targetDir, "src"), { recursive: true });
   writeFileSync(join(ctx.config.targetDir, "src", "cli.js"), RENDER_JS.replace(/ \* Restoring.*\n/, ""));
   const item = await runUpgrade(ctx, store.item("n1", "gamma", "3.0.0"));
   assert.equal(item.status, "tests_passed");
   assert.equal(item.detail.securityReview, undefined);
+});
+
+test("a fix that edits tests or a lockfile is undone, rejected, and the package needs a human", async () => {
+  const behavior = { gamma: "fail" };
+  let target;
+  let fixed = false;
+  const restoredFromHead = [];
+  const write = (path, text) => {
+    mkdirSync(dirname(join(target, path)), { recursive: true });
+    writeFileSync(join(target, path), text);
+  };
+  const { dir, ctx, store, calls, log } = setup({
+    behavior,
+    // A fixer that makes the tests pass by weakening one and adding another, and hand-edits the lockfile.
+    tirion: () => {
+      fixed = true;
+      behavior.gamma = "pass";
+      write("src/cli.js", "fixed source\n");
+      write("test/cli.test.js", "weakened test\n");
+      write("test/new.test.js", "new test\n");
+      write("package-lock.json", "hand-edited lockfile\n");
+      return { code: 0, stdout: JSON.stringify({ exit_code: 0, outcome: { status: "completed" } }), stderr: "" };
+    },
+    gitOverride: (args) => {
+      if (args[0] === "diff" && args.includes("--name-only")) {
+        const changed = fixed ? ["package-lock.json", "package.json", "src/cli.js", "test/cli.test.js"] : ["package-lock.json", "package.json"];
+        return { code: 0, stdout: `${changed.join("\0")}\0`, stderr: "" };
+      }
+      if (args[0] === "ls-files") return { code: 0, stdout: fixed ? "test/new.test.js\0" : "", stderr: "" };
+      if (args[0] === "checkout" && args.includes("--")) {
+        const path = args.at(-1);
+        restoredFromHead.push(path);
+        if (path === "test/new.test.js") return { code: 1, stdout: "", stderr: `error: pathspec '${path}' did not match any file(s) known to git` };
+        write(path, "head content\n");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return undefined;
+    }
+  });
+  target = ctx.config.targetDir;
+  write("package-lock.json", "lockfile after npm install\n");
+
+  const item = await runUpgrade(ctx, store.item("n1", "gamma", "3.0.0"));
+  assert.equal(calls.length, 1);
+  assert.equal(item.status, "needs_human");
+  assert.equal(item.reason, "fixer edited tests or lockfiles: package-lock.json, test/cli.test.js, test/new.test.js");
+  assert.equal(item.detail.fix_1.rejected, true);
+  assert.deepEqual(item.detail.fix_1.rejectedFiles, ["package-lock.json", "test/cli.test.js", "test/new.test.js"]);
+  assert.equal(item.detail.fix_1.verdict, undefined, "a rejected fix is never verified");
+
+  // Each protected file is back as it was before the fix; the fixer's source change is not touched by the guard.
+  assert.equal(readFileSync(join(target, "package-lock.json"), "utf8"), "lockfile after npm install\n", "the install's lockfile, not HEAD's");
+  assert.equal(readFileSync(join(target, "test/cli.test.js"), "utf8"), "head content\n");
+  assert.equal(existsSync(join(target, "test/new.test.js")), false, "a test the fixer created is removed");
+  assert.deepEqual(restoredFromHead.sort(), ["test/cli.test.js", "test/new.test.js"]);
+
+  // The tests never ran on the rejected fix, and no more fixes were tried.
+  assert.equal(readEffects(dir).filter((effect) => effect.command === "npm" && effect.args[0] === "test").length, 1);
+  const rejected = readRunLog(log.path).find((entry) => entry.event === "fix.rejected");
+  assert.deepEqual([rejected.attempt, rejected.files, rejected.restored], [1, ["package-lock.json", "test/cli.test.js", "test/new.test.js"], true]);
+  assert.ok(readRunLog(log.path).some((entry) => entry.event === "rolled_back"));
+  assert.equal(existsSync(join(dirname(ctx.config.stateDb), "fix-guard", "n1", "gamma@3.0.0")), false, "backups are dropped once the upgrade settles");
 });
 
 test("work-directory rules", () => {

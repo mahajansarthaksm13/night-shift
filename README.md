@@ -61,6 +61,12 @@ flowchart LR
   but `javascript:` links were no longer blocked. That is why this hold exists, and on the second night
   it caught the same fix.
 
+- **Two guards a real team would ask for.** No credential reaches npm, git or the tests: child processes
+  get an environment with every token removed, the GitHub token goes only to `git fetch`/`git push`, and
+  upgrades install with `--ignore-scripts`. And the fixer rules are enforced in code, not just asked for:
+  if a fix touches a test file or hand-edits a lockfile, those files are restored and the package goes to
+  *needs a human* (`src/agents/fix-guard.mjs`).
+
 ### What a morning looks like
 
 ```
