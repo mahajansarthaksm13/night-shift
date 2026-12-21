@@ -3,7 +3,7 @@ coverage/
 .env
 state/
 runs/
-MORNING_REPORT.md
+/MORNING_REPORT.md
 fixtures/night-shift-fixture/node_modules/
 fixtures/night-shift-fixture/coverage/
 .vscode/
