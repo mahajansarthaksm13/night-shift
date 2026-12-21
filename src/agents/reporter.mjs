@@ -449,23 +449,51 @@ export function narrativeProblems(text) {
   return problems;
 }
 
+/** The groups of the fallback summary, in the order it names them; every package is in exactly one. */
+export const PACKAGE_GROUPS = ["clean", "fixedAndReady", "securityHold", "needsHuman", "broken", "skipped"];
+
+/**
+ * The one group a package belongs to: ready without a fix (clean), ready after a verified fix,
+ * held for security review (even when its gate also failed), broken, skipped, or else needs a human.
+ */
+export function packageGroup(item) {
+  if (item.status === "skipped") return "skipped";
+  if (item.status === "error") return "broken";
+  if (item.status === "security_review" || needsSecurityReview(item)) return "securityHold";
+  if (item.status === "ready") return verifiedAttempt(item) === undefined ? "clean" : "fixedAndReady";
+  return "needsHuman";
+}
+
 /** What the night did, counted the same way for the model's facts and the fallback summary. */
 export function nightCounts(items) {
-  const count = (test) => items.filter(test).length;
-  const fixed = (item) => verifiedAttempt(item) !== undefined;
+  const groups = Object.fromEntries(PACKAGE_GROUPS.map((group) => [group, 0]));
+  for (const item of items) groups[packageGroup(item)] += 1;
   const withPr = items.filter((item) => item.prNumber);
   return {
     total: items.length,
-    clean: count((item) => item.detail?.testsPassed && !fixed(item)),
-    fixedByTirion: count(fixed),
-    readyToMerge: count((item) => item.status === "ready"),
-    needYou: count((item) => NEED_YOU.has(item.status)),
-    securityReview: count(needsSecurityReview),
-    broken: count((item) => item.status === "error"),
-    skipped: count((item) => item.status === "skipped"),
+    ...groups,
+    tirionFixes: items.filter((item) => verifiedAttempt(item) !== undefined).length,
     prs: withPr.length,
     gatesPassed: withPr.filter((item) => item.gate === "OK").length
   };
+}
+
+const GROUP_LABEL = {
+  clean: () => "upgraded cleanly",
+  fixedAndReady: () => "ready after a Tirion fix",
+  securityHold: () => "held for security review",
+  needsHuman: (n) => (n === 1 ? "needs a human" : "need a human"),
+  broken: () => "broken",
+  skipped: () => "skipped"
+};
+
+/** "escape-html is held for security review: escape (src/util.js:44)." for one hold, a count for several. */
+function securitySentence(items) {
+  const held = items.filter((item) => packageGroup(item) === "securityHold");
+  if (held.length === 0) return undefined;
+  if (held.length > 1) return `${held.length} packages (first ${held[0].name}) are held for security review.`;
+  const summary = held[0].detail?.securityReview?.summary;
+  return `${held[0].name} is held for security review${summary ? ": " + headWords(summary, 100) : ""}.`;
 }
 
 function joinParts(parts) {
@@ -480,22 +508,17 @@ function joinParts(parts) {
  */
 export function fallbackNarrative(items, { tirionSpentUsd, durationMs } = {}) {
   const counts = nightCounts(items);
-  const parts = [
-    [counts.clean, "upgraded cleanly"],
-    [counts.fixedByTirion, "fixed by Tirion"],
-    [counts.needYou, "need you"],
-    [counts.broken, "broken"],
-    [counts.skipped, "skipped"]
-  ]
-    .filter(([n]) => n > 0)
-    .map(([n, label]) => `${n} ${label}`);
+  const parts = PACKAGE_GROUPS.filter((group) => counts[group] > 0).map((group) => `${counts[group]} ${GROUP_LABEL[group](counts[group])}`);
   const ran = durationMs >= 60_000 ? `ran ${formatDuration(durationMs)} unattended over` : "considered";
   const sentences = [`Overnight the Night Shift ${ran} ${items.length} upgrade(s)${parts.length > 0 ? ": " + joinParts(parts) : ""}.`];
   const spend = [];
-  if (typeof tirionSpentUsd === "number" && (tirionSpentUsd > 0 || counts.fixedByTirion > 0)) spend.push(`Tirion's fixes cost $${tirionSpentUsd.toFixed(2)}`);
+  if (typeof tirionSpentUsd === "number" && (tirionSpentUsd > 0 || counts.tirionFixes > 0)) spend.push(`Tirion's fixes cost $${tirionSpentUsd.toFixed(2)}`);
   if (counts.prs > 0) spend.push(`SonarQube gates passed on ${counts.gatesPassed} of ${counts.prs} PRs`);
   if (spend.length > 0) sentences.push(`${joinParts(spend)}.`);
-  const [top] = errorGroups(items);
+  const security = securitySentence(items);
+  if (security) sentences.push(security);
+  // A security hold is not a failure: only the other problems are quoted as errors.
+  const [top] = errorGroups(items.filter((item) => packageGroup(item) !== "securityHold"));
   if (top) {
     const quote = headWords(top.error, 140).replaceAll('"', "'");
     const who = top.count > 1 ? `${top.count} packages (first ${top.packages[0]}) failed with` : `${top.packages[0]} failed with`;
@@ -586,13 +609,16 @@ export async function publishReport(ctx) {
   const items = ctx.store.items(ctx.nightId);
   ctx.log.write(AGENT, "report", "report.publishing", { items: items.length });
   const logFile = runLogPath(ctx.config.runsDir, ctx.nightId);
-  const { durationMs } = verifyLog(readRunLog(logFile));
+  // One snapshot of the log for the narrative and the report, so the narrative's own log lines (a
+  // retry, a fallback) cannot make its unattended time differ from the headline's.
+  const entries = readRunLog(logFile);
+  const { durationMs } = verifyLog(entries);
   const narrative = await narrate(ctx, items, { tirionSpentUsd: night.tirionSpentUsd, durationMs });
   const markdown = buildReport({
     night,
     items,
     notes: ctx.store.notes(ctx.nightId),
-    entries: readRunLog(logFile),
+    entries,
     config: ctx.config,
     logFile,
     narrative

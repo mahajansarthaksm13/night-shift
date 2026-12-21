@@ -7,7 +7,16 @@ import { echoModel } from "@future-agi/omega-core";
 import { scriptedModel } from "@future-agi/omega-core/testing";
 import { readFileSync } from "node:fs";
 import { GATE_POLL_RETRIES, openGate, pollGates } from "../src/agents/gatekeeper.mjs";
-import { buildReport, fallbackNarrative, headline, narrativeProblems, publishReport } from "../src/agents/reporter.mjs";
+import {
+  buildReport,
+  fallbackNarrative,
+  headline,
+  narrativeProblems,
+  nightCounts,
+  PACKAGE_GROUPS,
+  packageGroup,
+  publishReport
+} from "../src/agents/reporter.mjs";
 import { RunLog, readRunLog } from "../src/run-log.mjs";
 import { StateStore } from "../src/store.mjs";
 import { createFakeExec, fakeClock, readEffects, testConfig } from "./helpers/fake-env.mjs";
@@ -286,11 +295,80 @@ test("the fallback summary counts clean, fixed and needs-you upgrades, Tirion's 
   const summary = fallbackNarrative(items, { tirionSpentUsd: 0.4567, durationMs: (7 * 60 + 26) * 60_000 });
   assert.equal(
     summary,
-    "Overnight the Night Shift ran 7h 26m unattended over 16 upgrade(s): 13 upgraded cleanly, 2 fixed by Tirion and 1 need you. " +
+    "Overnight the Night Shift ran 7h 26m unattended over 16 upgrade(s): 13 upgraded cleanly, 2 ready after a Tirion fix and 1 needs a human. " +
       "Tirion's fixes cost $0.46 and SonarQube gates passed on 15 of 15 PRs. " +
       'marked failed with "tests still fail after 3 fix attempt(s)". Details are in the sections below.'
   );
   assert.deepEqual(narrativeProblems(summary), []);
+});
+
+test("the fallback puts every package in exactly one group, and calls a security hold a hold, not a failure", () => {
+  const verified = { fix_1: { ran: true, verdict: "fixed (tests verified by Gatekeeper)" }, testsPassed: true };
+  const items = [
+    { name: "clean", target: "2.0.0", status: "ready", prNumber: 1, gate: "OK", detail: { testsPassed: true } },
+    { name: "ajv", target: "8.20.0", status: "ready", prNumber: 2, gate: "OK", detail: verified },
+    // Fixed by Tirion but held: counted once, as a security hold, not also as a fix that is ready.
+    {
+      name: "escape-html",
+      target: "1.0.3",
+      status: "security_review",
+      prNumber: 3,
+      gate: "OK",
+      reason: "tests and the SonarQube gate passed, but the fix touches security-sensitive code",
+      detail: { ...verified, securityReview: { summary: "escape (src/util.js:44)" } }
+    },
+    // A held fix whose gate also failed is still one security hold, not also a needs-human item.
+    { name: "beta", target: "2.0.0", status: "gate_failed", prNumber: 4, gate: "ERROR", reason: "quality gate failed", detail: { securityReview: { summary: "sanitize (src/render.js:12)" } } },
+    { name: "marked", target: "18.4.2", status: "needs_human", reason: "tests still fail after 3 fix attempt(s)", detail: {} },
+    { name: "gamma", target: "3.0.0", status: "local_only", reason: "OPEN_PULL_REQUESTS is off", detail: { testsPassed: true } },
+    { name: "eps", target: "2.0.0", status: "error", reason: "workflow failed", detail: {} },
+    { name: "delta", target: "2.0.0-beta.1", status: "skipped", reason: "prerelease", detail: {} }
+  ];
+  assert.deepEqual(items.map(packageGroup), ["clean", "fixedAndReady", "securityHold", "securityHold", "needsHuman", "needsHuman", "broken", "skipped"]);
+  const counts = nightCounts(items);
+  assert.equal(PACKAGE_GROUPS.reduce((sum, group) => sum + counts[group], 0), counts.total, "the groups add up to the total");
+  assert.equal(counts.tirionFixes, 2);
+
+  const summary = fallbackNarrative(items, { tirionSpentUsd: 0.5, durationMs: 6 * 3_600_000 });
+  assert.match(
+    summary,
+    /^Overnight the Night Shift ran 6h 00m unattended over 8 upgrade\(s\): 1 upgraded cleanly, 1 ready after a Tirion fix, 2 held for security review, 2 need a human, 1 broken and 1 skipped\. /
+  );
+  assert.match(summary, /2 packages \(first escape-html\) are held for security review\./);
+  assert.doesNotMatch(summary, /escape-html failed|beta failed/, "a security hold is never called a failure");
+  assert.deepEqual(narrativeProblems(summary), []);
+
+  const one = fallbackNarrative(items.slice(0, 3), {});
+  assert.equal(
+    one,
+    "Overnight the Night Shift considered 3 upgrade(s): 1 upgraded cleanly, 1 ready after a Tirion fix and 1 held for security review. " +
+      "SonarQube gates passed on 3 of 3 PRs. escape-html is held for security review: escape (src/util.js:44). Details are in the sections below."
+  );
+});
+
+test("the fallback's unattended time is the headline's, even when the narrative's own log lines come later", async () => {
+  const { ctx, store } = setup({});
+  const clock = fakeClock("2026-12-19T22:00:00Z");
+  // Every log line is a minute after the one before, so lines written after the snapshot would show.
+  ctx.log = new RunLog({
+    runsDir: ctx.config.runsDir,
+    nightId: "n1",
+    now: () => {
+      const at = clock.now();
+      clock.advance(60_000);
+      return at;
+    }
+  });
+  ctx.log.write("night-shift", "night", "process.started");
+  clock.advance(7 * 3_600_000);
+  store.updateItem("n1", "alpha", "1.0.1", { status: "ready", prNumber: 7, gate: "OK" });
+  Object.assign(ctx, { model: scriptedModel({ id: "down", turns: [new Error("no first byte within 120 s")] }), modelLive: true });
+  const report = readFileSync((await publishReport(ctx)).path, "utf8");
+  const headlineTime = /· (\d+h \d{2}m) unattended\*\*$/m.exec(report.split("\n")[0])[1];
+  const narrativeTime = /ran (\d+h \d{2}m) unattended over/.exec(report)[1];
+  assert.equal(headlineTime, "7h 01m");
+  assert.equal(narrativeTime, headlineTime);
+  assert.match(sectionOf(report, "Unattended proof"), /\| Span of the run log \| 7h 01m /);
 });
 
 test("narrative limits: sentences, words, headings, lists, code blocks and paragraphs", () => {
@@ -305,7 +383,7 @@ test("narrative limits: sentences, words, headings, lists, code blocks and parag
   assert.equal(fallbackNarrative([]), "Overnight the Night Shift considered 0 upgrade(s). Details are in the sections below.");
 });
 
-const IN_SHORT_FALLBACK = "## In short\n\nOvernight the Night Shift considered 3 upgrade(s): 3 need you. Details are in the sections below.\n";
+const IN_SHORT_FALLBACK = "## In short\n\nOvernight the Night Shift considered 3 upgrade(s): 3 need a human. Details are in the sections below.\n";
 
 for (const [kind, error] of [
   ["an error", new Error("provider down")],

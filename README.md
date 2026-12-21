@@ -5,9 +5,72 @@ They upgrade its outdated npm dependencies one at a time and gate every upgrade 
 SonarQube Cloud quality gate. In the morning they leave a `MORNING_REPORT.md`. Kill the process at any
 moment and start it again: it resumes from the last completed step.
 
+## At a glance
+
+**Demo video (3 min):** _link coming_ · **Fixture repository:** [mahajansarthaksm13/night-shift-fixture](https://github.com/mahajansarthaksm13/night-shift-fixture) · **Every PR the agents opened:** [fixture pull requests](https://github.com/mahajansarthaksm13/night-shift-fixture/pulls?q=is%3Apr)
+
+### Two real nights, both verified
+
+| Night | Unattended | Result | Tirion | Restarts | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| Dec 20, 05:19 → 12:45 IST | **7h 26m** | 16 of 16 upgrades as PRs, every SonarQube gate `OK` | 3 code fixes, $0.67 | 0 | [log](evidence/night-2026-12-20/) · [report](evidence/night-2026-12-20/MORNING_REPORT.md) · [verify](evidence/night-2026-12-20/VERIFY_LOG.txt) |
+| Dec 20, 23:58 → Dec 21, 07:34 IST | **7h 36m** | 15 PRs ready, 1 held for security review, 16 of 16 gates `OK` | 3 code fixes, $0.65 | **1 (pulled the plug, resumed)** | [log](evidence/night-2026-12-21/) · [report](evidence/night-2026-12-21/MORNING_REPORT.md) · [verify](evidence/night-2026-12-21/VERIFY_LOG.txt) |
+
+`npm run verify-log` on the second night's log:
+
 ```
-**5 PRs ready · 2 need you · 0 broken · 6h 41m unattended**
+PASS: 1283 entries over 7h 36m; longest gap 0h 29m; 2 process(es), 1 restart(s); 0 human inputs
 ```
+
+The second night was killed by closing its terminal two minutes in, after six PRs, then started again. The log shows a
+second process with `resumed: true` that continued with the next package; no completed step ran twice.
+
+### How it works
+
+```mermaid
+flowchart LR
+  S["Scout<br/>npm outdated → risk-ranked queue"] --> U["Upgrader<br/>branch · install · test"]
+  U -- "tests fail" --> T["Tirion, headless<br/>supervised by Omega's SubagentSupervisor<br/>inside a LocalSandbox"]
+  T -- "fix, re-test" --> U
+  U -- "still failing" --> H["Rolled back<br/>needs a human"]
+  U -- "tests pass" --> G["Gatekeeper<br/>push · draft PR"]
+  G --> Q["SonarQube Cloud<br/>PR quality gate"]
+  Q --> G
+  G -- "gate OK" --> R1["PR ready for review"]
+  G -- "security-sensitive fix" --> R2["Draft PR<br/>needs security review"]
+  R1 --> RP["Reporter<br/>MORNING_REPORT.md"]
+  R2 --> RP
+  H --> RP
+  DB[("SQLite: Omega workflow<br/>checkpoint after every step")] -.-> U
+  DB -.-> G
+```
+
+### How Tirion, Omega and SonarQube work together
+
+- **Tirion built the project** (agents, durability layer, tests, fixture, CI) and **fixes code at runtime**:
+  when an upgrade breaks the tests, the Upgrader calls Tirion headlessly to repair the source.
+- **Omega runs the night.** Every per-package pipeline is an Omega workflow with a checkpoint after each
+  step, so a killed process resumes where it stopped. Omega's `SubagentSupervisor` supervises every
+  Tirion call (cookbook recipe 52) in a sandbox that never sees your tokens, with per-call and per-night
+  cost caps.
+- **SonarQube decides what ships.** A PR is marked ready only when the tests pass **and** its SonarQube
+  Cloud quality gate is `OK`. This repository's own `main` branch passes its gate on every push.
+- **A green build is not the last word on security.** When a Tirion fix touches sanitizing, escaping,
+  auth, crypto or token code, the PR stays a draft labelled `needs security review`, even with tests and
+  gate green. On the first night Tirion rebuilt `marked`'s removed sanitizer by hand: the tests passed,
+  but `javascript:` links were no longer blocked. That is why this hold exists, and on the second night
+  it caught the same fix.
+
+### What a morning looks like
+
+```
+**15 PRs ready · 1 need you (1 security review) · 0 broken · 7h 36m unattended**
+```
+
+The full report lists every PR with its gate link, the source diff of each Tirion fix with its cost,
+what needs you and why (with suggested next steps), the key moments of the night and the unattended proof.
+
+## The four agents
 
 | Agent | Job |
 | --- | --- |
@@ -179,5 +242,4 @@ node --env-file=.env scripts/reset-fixture.mjs --apply   # closes the PRs and de
 
 - **Tirion** (Sonar's coding agent) built the project: the agents, the durability layer, the tests, the
   fixture repository and the CI setup.
-- **Claude** (Anthropic) was used alongside it as a reviewer and planner: reviewing Tirion's plan and diffs,
-  checking the test night's logs, and writing `scripts/reset-fixture.mjs`.
+- **Claude** (Anthropic) was used for review and planning; it did not write the agents or their tests.
